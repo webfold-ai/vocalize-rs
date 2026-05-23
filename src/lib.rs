@@ -1,0 +1,17 @@
+//! vocalize — local, real-time, pure-Rust speech-to-text dictation.
+//!
+//! Pipeline (all on CPU, all Rust → rustc → LLVM):
+//!   audio → [dsp] log-mel frontend (FFT, no matmul)
+//!         → [model] streaming SSM acoustic model + CTC head
+//!         → [streaming] LocalAgreement self-revision
+//!         → [commands] voice-command editing ("scratch that", …) → text
+//!
+//! The acoustic model is a fixed-size recurrent (diagonal SSM) network — O(1) state
+//! per step, the right shape for streaming. Random-initialised today; weights slot in.
+
+pub mod audio;
+pub mod commands;
+pub mod dsp;
+pub mod engine;
+pub mod model;
+pub mod streaming;

@@ -1,0 +1,144 @@
+//! Matmul-free DSP frontend: framing → Hann window → real FFT → mel filterbank →
+//! log → DCT-II → MFCC. Standard speech features, ~no big matmul, fast on CPU.
+
+use realfft::num_complex::Complex;
+use realfft::RealFftPlanner;
+
+pub struct MelFrontend {
+    pub sample_rate: f32,
+    pub frame_len: usize, // samples per analysis frame (25 ms)
+    pub hop_len: usize,   // step between frames (10 ms)
+    pub n_fft: usize,
+    pub n_mels: usize,
+    pub n_mfcc: usize,
+    window: Vec<f32>,
+    mel_fb: Vec<Vec<f32>>, // n_mels x (n_fft/2 + 1)
+}
+
+impl MelFrontend {
+    /// 16 kHz mono, 25 ms / 10 ms frames, 40 mel bins, 13 MFCCs.
+    pub fn new_16k() -> Self {
+        let sample_rate = 16_000.0;
+        let frame_len = 400;
+        let hop_len = 160;
+        let n_fft = 512;
+        let n_mels = 40;
+        let n_mfcc = 13;
+        let window = hann(frame_len);
+        let mel_fb = mel_filterbank(n_mels, n_fft, sample_rate, 0.0, 8_000.0);
+        Self { sample_rate, frame_len, hop_len, n_fft, n_mels, n_mfcc, window, mel_fb }
+    }
+
+    pub fn n_frames(&self, n_samples: usize) -> usize {
+        if n_samples < self.frame_len {
+            0
+        } else {
+            1 + (n_samples - self.frame_len) / self.hop_len
+        }
+    }
+
+    /// Log-mel spectrogram. Returns `frames x n_mels` — the acoustic model's input.
+    pub fn logmel(&self, signal: &[f32]) -> Vec<Vec<f32>> {
+        let mut planner = RealFftPlanner::<f32>::new();
+        let r2c = planner.plan_fft_forward(self.n_fft);
+        let mut inbuf: Vec<f32> = r2c.make_input_vec();
+        let mut spec: Vec<Complex<f32>> = r2c.make_output_vec();
+        let n_bins = self.n_fft / 2 + 1;
+
+        let frames = self.n_frames(signal.len());
+        let mut out = Vec::with_capacity(frames);
+        for f in 0..frames {
+            let start = f * self.hop_len;
+            for i in 0..self.n_fft {
+                inbuf[i] = if i < self.frame_len {
+                    signal[start + i] * self.window[i]
+                } else {
+                    0.0
+                };
+            }
+            r2c.process(&mut inbuf, &mut spec).expect("rfft");
+
+            let mut frame = vec![0.0f32; self.n_mels];
+            for m in 0..self.n_mels {
+                let mut e = 0.0f32;
+                for b in 0..n_bins {
+                    e += self.mel_fb[m][b] * spec[b].norm_sqr();
+                }
+                frame[m] = (e + 1e-10).ln();
+            }
+            out.push(frame);
+        }
+        out
+    }
+
+    /// MFCCs (`frames x n_mfcc`): DCT-II of the log-mel features.
+    pub fn mfcc(&self, signal: &[f32]) -> Vec<Vec<f32>> {
+        let dct = dct_matrix(self.n_mfcc, self.n_mels);
+        self.logmel(signal)
+            .into_iter()
+            .map(|logmel| {
+                (0..self.n_mfcc)
+                    .map(|k| {
+                        let mut s = 0.0f32;
+                        for n in 0..self.n_mels {
+                            s += dct[k][n] * logmel[n];
+                        }
+                        s
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+}
+
+fn hann(n: usize) -> Vec<f32> {
+    (0..n)
+        .map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / (n as f32 - 1.0)).cos())
+        .collect()
+}
+
+fn hz_to_mel(f: f32) -> f32 {
+    2595.0 * (1.0 + f / 700.0).log10()
+}
+fn mel_to_hz(m: f32) -> f32 {
+    700.0 * (10f32.powf(m / 2595.0) - 1.0)
+}
+
+fn mel_filterbank(n_mels: usize, n_fft: usize, sr: f32, fmin: f32, fmax: f32) -> Vec<Vec<f32>> {
+    let n_bins = n_fft / 2 + 1;
+    let (mel_min, mel_max) = (hz_to_mel(fmin), hz_to_mel(fmax));
+    // n_mels + 2 equally-spaced mel points, mapped to fft bins
+    let pts: Vec<usize> = (0..n_mels + 2)
+        .map(|i| {
+            let mel = mel_min + (mel_max - mel_min) * i as f32 / (n_mels as f32 + 1.0);
+            ((mel_to_hz(mel) * n_fft as f32 / sr).floor() as usize).min(n_bins - 1)
+        })
+        .collect();
+
+    let mut fb = vec![vec![0.0f32; n_bins]; n_mels];
+    for m in 0..n_mels {
+        let (l, c, r) = (pts[m], pts[m + 1], pts[m + 2]);
+        if c > l {
+            for b in l..c {
+                fb[m][b] = (b - l) as f32 / (c - l) as f32;
+            }
+        }
+        if r > c {
+            for b in c..r {
+                fb[m][b] = (r - b) as f32 / (r - c) as f32;
+            }
+        }
+    }
+    fb
+}
+
+fn dct_matrix(n_mfcc: usize, n_mels: usize) -> Vec<Vec<f32>> {
+    let mut d = vec![vec![0.0f32; n_mels]; n_mfcc];
+    for k in 0..n_mfcc {
+        for n in 0..n_mels {
+            d[k][n] =
+                (std::f32::consts::PI / n_mels as f32 * (n as f32 + 0.5) * k as f32).cos();
+        }
+    }
+    d
+}

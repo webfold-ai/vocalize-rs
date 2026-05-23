@@ -1,0 +1,18 @@
+[package]
+name = "vocalize"
+version = "0.1.0"
+edition = "2021"
+description = "Local, real-time, pure-Rust speech-to-text dictation (CPU)"
+
+[dependencies]
+realfft = "3"
+hound = "3.5"
+anyhow = "1"
+
+[lib]
+name = "vocalize"
+path = "src/lib.rs"
+
+[[bin]]
+name = "vocalize"
+path = "src/main.rs"
