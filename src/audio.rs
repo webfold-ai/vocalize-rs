@@ -69,8 +69,9 @@ pub fn read_wav_16k_mono(path: &str) -> anyhow::Result<Vec<f32>> {
     Ok(resample_to_16k(&mono, spec.sample_rate))
 }
 
-/// Linear-interpolation resample of mono audio to 16 kHz.
-fn resample_to_16k(input: &[f32], src_rate: u32) -> Vec<f32> {
+/// Linear-interpolation resample of mono audio to 16 kHz. Used by both the WAV
+/// loader and live mic capture (which records at the device's native rate).
+pub fn resample_to_16k(input: &[f32], src_rate: u32) -> Vec<f32> {
     const DST: u32 = 16_000;
     if src_rate == DST || input.is_empty() {
         return input.to_vec();

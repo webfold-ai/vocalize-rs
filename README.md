@@ -22,6 +22,7 @@ Transcript:
 | `whisper` | Whisper tiny.en inference in Candle (encoder→decoder, greedy, no-timestamps), pure Rust, CPU | ✅ **transcribes** |
 | `dsp` | log-mel / MFCC frontend (real FFT, no matmul) | ✅ real |
 | `audio` | WAV loader → 16 kHz mono (downmix + resample), synthetic signal | ✅ real |
+| `mic` | live capture via cpal → 16 kHz mono (feature `mic`; Linux needs `libasound2-dev`) | ✅ real |
 | `streaming` | LocalAgreement self-revision (commit stable prefix, revise the tail) | ✅ real |
 | `commands` | voice-command editing — "scratch that", "new line", "cap that", … | ✅ real (tested) |
 | `engine` | `SttEngine` trait; `WhisperEngine` (real) + `AcousticEngine` (custom SSM, below) | ✅ real |
@@ -50,6 +51,21 @@ cargo run --release -- speech.wav    # any WAV (any rate/channels → 16 kHz mon
 cargo test --release                 # command-grammar + streaming unit tests
 ```
 
+### Live microphone (feature `mic`)
+
+Live dictation is behind the `mic` feature so the default build needs no audio
+system. On Linux it links ALSA, so building it requires `libasound2-dev`:
+
+```sh
+sudo apt install libasound2-dev          # one-time (Debian/Ubuntu)
+cargo run --release --features mic -- --mic
+```
+
+Records each utterance until you press Enter, transcribes it, and applies voice
+commands ("scratch that", "cap that", …) to a running document. The device's native
+rate/format/channels are negotiated automatically (e.g. 44.1 kHz stereo F32) and
+downmixed + resampled to 16 kHz mono.
+
 ## Two model paths
 
 - **`whisper` (now):** a proven, already-trained model run in pure Rust. This is what
@@ -61,8 +77,8 @@ cargo test --release                 # command-grammar + streaming unit tests
 
 ## Next
 
-- Live mic capture (`cpal`; needs `libasound2-dev`).
 - Streaming partials for Whisper (sliding-window re-decode + LocalAgreement).
+- Pin/select a specific input device (currently uses the system default).
 - Wider command grammar + punctuation polish.
 - Train the custom SSM model so the whole stack — including the model — is ours.
 
