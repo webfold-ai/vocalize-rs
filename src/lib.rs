@@ -15,3 +15,4 @@ pub mod dsp;
 pub mod engine;
 pub mod model;
 pub mod streaming;
+pub mod whisper;

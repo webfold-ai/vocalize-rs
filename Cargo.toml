@@ -9,6 +9,20 @@ realfft = "3"
 hound = "3.5"
 anyhow = "1"
 
+# Real ASR inference, pure Rust (no Python/C++ kernels). CPU.
+candle-core = "0.10"
+candle-nn = "0.10"
+candle-transformers = "0.10"
+# decode-only; drop the reqwest/progressbar bloat but keep onig (the only native
+# regex backend in 0.21). onig is C, but used only for tokenizer encode — which we
+# never call — so the inference path stays pure Rust.
+tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+
 [lib]
 name = "vocalize"
 path = "src/lib.rs"

@@ -34,3 +34,57 @@ pub fn read_wav(path: &str) -> anyhow::Result<Vec<f32>> {
     };
     Ok(samples)
 }
+
+/// Read any WAV and return 16 kHz **mono** f32 in [-1, 1] — the format Whisper
+/// expects. Handles arbitrary channel counts (averaged), bit depths (scaled by the
+/// real bit depth), and sample rates (linear resample). Linear resampling is naive
+/// but fine for dictation; record at 16 kHz mono for best fidelity.
+pub fn read_wav_16k_mono(path: &str) -> anyhow::Result<Vec<f32>> {
+    let mut reader = hound::WavReader::open(path)?;
+    let spec = reader.spec();
+    let ch = spec.channels.max(1) as usize;
+
+    // Interleaved samples → f32 in [-1, 1].
+    let interleaved: Vec<f32> = match spec.sample_format {
+        hound::SampleFormat::Float => reader.samples::<f32>().map(|s| s.unwrap_or(0.0)).collect(),
+        hound::SampleFormat::Int => {
+            let scale = (1i64 << (spec.bits_per_sample - 1)) as f32;
+            reader
+                .samples::<i32>()
+                .map(|s| s.unwrap_or(0) as f32 / scale)
+                .collect()
+        }
+    };
+
+    // Downmix to mono by averaging channels.
+    let mono: Vec<f32> = if ch <= 1 {
+        interleaved
+    } else {
+        interleaved
+            .chunks(ch)
+            .map(|frame| frame.iter().sum::<f32>() / ch as f32)
+            .collect()
+    };
+
+    Ok(resample_to_16k(&mono, spec.sample_rate))
+}
+
+/// Linear-interpolation resample of mono audio to 16 kHz.
+fn resample_to_16k(input: &[f32], src_rate: u32) -> Vec<f32> {
+    const DST: u32 = 16_000;
+    if src_rate == DST || input.is_empty() {
+        return input.to_vec();
+    }
+    let ratio = src_rate as f64 / DST as f64;
+    let out_len = ((input.len() as f64) / ratio).floor() as usize;
+    (0..out_len)
+        .map(|i| {
+            let pos = i as f64 * ratio;
+            let i0 = pos.floor() as usize;
+            let frac = (pos - i0 as f64) as f32;
+            let a = input[i0];
+            let b = *input.get(i0 + 1).unwrap_or(&a);
+            a + (b - a) * frac
+        })
+        .collect()
+}
