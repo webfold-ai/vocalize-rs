@@ -294,6 +294,13 @@ fn main() -> anyhow::Result<()> {
         .unwrap_or(400);
     let lr: f64 = arg_val("--lr").and_then(|s| s.parse().ok()).unwrap_or(2e-3);
     let fused = arg_val("--scan").map(|s| s != "naive").unwrap_or(true);
+    // Corpus-training knobs (used with --manifest).
+    let epochs: usize = arg_val("--epochs")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
+    let batch: usize = arg_val("--batch").and_then(|s| s.parse().ok()).unwrap_or(8);
+    let save_path = arg_val("--save");
+    let eval_manifest = arg_val("--eval");
 
     if args.iter().any(|a| a == "--bench-scan") {
         return bench_scan(&dev);
@@ -372,8 +379,93 @@ fn main() -> anyhow::Result<()> {
             ..Default::default()
         },
     )?;
+
+    if manifest.is_some() {
+        // ---- Corpus training: minibatched SGD over epochs, shuffled each epoch ----
+        let eval_set: Vec<(Tensor, Vec<usize>, String)> = match &eval_manifest {
+            Some(m) => {
+                let exs = dataset::load_examples(m, &fe)?;
+                println!("eval:   {} clips from {m}", exs.len());
+                exs.iter()
+                    .map(|e| {
+                        Ok((
+                            frames_to_tensor(&e.frames, &dev)?,
+                            e.labels.clone(),
+                            e.text.clone(),
+                        ))
+                    })
+                    .collect::<anyhow::Result<_>>()?
+            }
+            None => Vec::new(),
+        };
+        let n = train_set.len();
+        let batch = batch.clamp(1, n);
+        println!("\ntraining: {epochs} epoch(s), batch {batch}/{n} clips, lr={lr}");
+        let mut rng = 0x2545_F491_4F6C_DD1Du64; // xorshift64* state
+        let mut shuffle = |idx: &mut [usize]| {
+            for i in (1..idx.len()).rev() {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                idx.swap(i, (rng as usize) % (i + 1));
+            }
+        };
+        let t0 = std::time::Instant::now();
+        let mut steps_done = 0usize;
+        for epoch in 0..epochs {
+            let mut idx: Vec<usize> = (0..n).collect();
+            shuffle(&mut idx);
+            let (mut epoch_loss, mut nb) = (0f32, 0usize);
+            for chunk in idx.chunks(batch) {
+                let mut loss = Tensor::zeros((), candle_core::DType::F32, &dev)?;
+                for &ci in chunk {
+                    let (x, tgt, _) = &train_set[ci];
+                    loss = (loss
+                        + model.forward(x)?.apply_op1(CtcOp {
+                            target: tgt.clone(),
+                        })?)?;
+                }
+                opt.backward_step(&loss)?;
+                epoch_loss += loss.to_scalar::<f32>()? / chunk.len() as f32;
+                nb += 1;
+                steps_done += 1;
+            }
+            let cer_note = if eval_set.is_empty() {
+                String::new()
+            } else {
+                format!(", eval CER {:.3}", mean_cer(&model, &eval_set)?)
+            };
+            println!(
+                "  epoch {:>3}/{epochs}  mean train loss {:.4}{cer_note}",
+                epoch + 1,
+                epoch_loss / nb.max(1) as f32
+            );
+            if let Some(p) = &save_path {
+                varmap.save(p)?;
+            }
+        }
+        println!(
+            "  ({:.0} ms/step over {steps_done} steps)",
+            t0.elapsed().as_secs_f64() * 1e3 / steps_done.max(1) as f64
+        );
+        if let Some(p) = &save_path {
+            println!(
+                "✅ checkpoint saved → {p} (safetensors; load via model::load_weights — TODO)"
+            );
+        }
+        for (x, _, text) in train_set.iter().take(3) {
+            let hyp: String = greedy_collapse(&model.forward(x)?.to_vec2::<f32>()?)
+                .iter()
+                .filter_map(|&i| vocalize::decode::idx_to_char(i))
+                .collect();
+            println!("  train sample: {text:?} → {hyp:?}");
+        }
+        return Ok(());
+    }
+
+    // ---- No manifest: synthetic full-batch overfit smoke test ----
     println!(
-        "\ntraining {} example(s), {steps} steps, lr={lr} (CTC loss):",
+        "\noverfitting {} synthetic example(s), {steps} steps, lr={lr}:",
         train_set.len()
     );
     let mut first = 0f32;
@@ -381,9 +473,8 @@ fn main() -> anyhow::Result<()> {
     for step in 0..=steps {
         let mut loss = Tensor::zeros((), candle_core::DType::F32, &dev)?;
         for (x, tgt, _) in &train_set {
-            let logits = model.forward(x)?;
             loss = (loss
-                + logits.apply_op1(CtcOp {
+                + model.forward(x)?.apply_op1(CtcOp {
                     target: tgt.clone(),
                 })?)?;
         }
@@ -400,36 +491,59 @@ fn main() -> anyhow::Result<()> {
         "  ({:.1} ms/step, loop only)",
         train_t0.elapsed().as_secs_f64() * 1e3 / (steps + 1) as f64
     );
-
-    // Greedy-decode each example and compare to its target.
     let mut all_ok = true;
-    for (x, tgt, text) in &train_set {
-        let logits = model.forward(x)?.to_vec2::<f32>()?;
-        let decoded = greedy_collapse(&logits);
-        let ok = &decoded == tgt;
-        all_ok &= ok;
-        let hyp: String = decoded
+    for (x, tgt, _) in &train_set {
+        let decoded = greedy_collapse(&model.forward(x)?.to_vec2::<f32>()?);
+        all_ok &= &decoded == tgt;
+        println!(
+            "  decoded {decoded:?} (target {tgt:?}) {}",
+            if &decoded == tgt { "✓" } else { "✗" }
+        );
+    }
+    println!("\nmean loss {first:.3} → final.");
+    println!(
+        "{}",
+        if all_ok {
+            "✅ config-S trains end-to-end in pure Rust on CPU — pipeline validated."
+        } else {
+            "⚠️ some examples didn't fully converge (loss should still have dropped sharply)."
+        }
+    );
+    Ok(())
+}
+
+/// Character error rate (Levenshtein / reference length) of greedy-decoded eval clips.
+fn mean_cer(model: &Model, set: &[(Tensor, Vec<usize>, String)]) -> anyhow::Result<f32> {
+    let (mut tot, mut n) = (0f32, 0usize);
+    for (x, _, text) in set {
+        let hyp: String = greedy_collapse(&model.forward(x)?.to_vec2::<f32>()?)
             .iter()
             .filter_map(|&i| vocalize::decode::idx_to_char(i))
             .collect();
-        if text.is_empty() {
-            println!(
-                "  decoded {decoded:?} (target {tgt:?}) {}",
-                if ok { "✓" } else { "✗" }
-            );
-        } else {
-            println!("  {:?} → {hyp:?} {}", text, if ok { "✓" } else { "✗" });
+        tot += cer(text, &hyp);
+        n += 1;
+    }
+    Ok(if n > 0 { tot / n as f32 } else { 0.0 })
+}
+
+fn cer(reference: &str, hyp: &str) -> f32 {
+    let r: Vec<char> = reference.chars().collect();
+    let h: Vec<char> = hyp.chars().collect();
+    if r.is_empty() {
+        return if h.is_empty() { 0.0 } else { 1.0 };
+    }
+    let mut prev: Vec<usize> = (0..=h.len()).collect();
+    let mut cur = vec![0usize; h.len() + 1];
+    for (i, &rc) in r.iter().enumerate() {
+        cur[0] = i + 1;
+        for (j, &hc) in h.iter().enumerate() {
+            cur[j + 1] = (prev[j] + usize::from(rc != hc))
+                .min(prev[j + 1] + 1)
+                .min(cur[j] + 1);
         }
+        std::mem::swap(&mut prev, &mut cur);
     }
-    println!("\nmean loss {first:.3} → final.");
-    if all_ok {
-        println!("✅ config-S trains end-to-end in pure Rust on CPU — pipeline validated.");
-    } else {
-        println!(
-            "⚠️ some examples didn't fully converge (loss should still have dropped sharply)."
-        );
-    }
-    Ok(())
+    prev[h.len()] as f32 / r.len() as f32
 }
 
 /// Greedy CTC collapse over raw logits → label ids (blank=0 dropped, repeats merged).
