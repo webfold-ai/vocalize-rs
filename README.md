@@ -72,10 +72,11 @@ single C library on the link line.
 
 - **`whisper` (now):** a proven, already-trained model run in pure Rust. This is what
   makes it usable today.
-- **`model` (our own, future):** a custom diagonal-SSM + CTC architecture sized for
-  streaming dictation. The shapes and decode path are real but the weights are random —
-  it needs *training* (no pretrained model has this shape to convert from). That's a GPU
-  job on real speech data, tracked separately.
+- **`model` (our own, future):** a custom causal diagonal-SSM + CTC architecture sized
+  for streaming dictation — frame-synchronous, O(1) state/step, ~50 ms emission latency
+  on CPU (no Whisper-style per-inference floor). The shapes and decode path are real but
+  the weights are random; it needs *training* (no pretrained model has this shape to
+  convert from). Full design & training plan: **[docs/streaming-ssm-spec.md](docs/streaming-ssm-spec.md)**.
 
 ## Next
 
