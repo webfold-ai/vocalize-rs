@@ -3,6 +3,7 @@ name = "vocalize"
 version = "0.1.0"
 edition = "2021"
 description = "Local, real-time, pure-Rust speech-to-text dictation (CPU)"
+default-run = "vocalize"
 
 [dependencies]
 realfft = "3"

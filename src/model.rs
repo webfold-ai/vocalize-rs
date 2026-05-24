@@ -161,14 +161,14 @@ impl Block {
         }
     }
 
-    /// x: `[T][d]` → `[T][d]`.
-    fn forward(&self, x: &[Vec<f32>]) -> Vec<Vec<f32>> {
+    /// Streaming block step: `x [T][d] → [T][d]`, threading the SSM state `h [d]` across
+    /// calls. Batch use is just this with a fresh zero state (see `AcousticModel::forward`).
+    fn forward_seq(&self, x: &[Vec<f32>], h: &mut [f32]) -> Vec<Vec<f32>> {
         let t = x.len();
         let d = self.d;
         let a: Vec<f32> = self.decay.iter().map(|&v| sigmoid(v)).collect();
 
         // SSM sub-layer: LN → ssm_in → scan → SiLU → ssm_out → residual.
-        let mut h = vec![0.0f32; d];
         let mut normed = vec![0.0f32; d];
         let mut u = vec![0.0f32; d];
         let mut gated = vec![0.0f32; d];
@@ -201,6 +201,13 @@ impl Block {
         }
         out
     }
+}
+
+/// Carried streaming state: per-block diagonal-SSM hidden state (`layers × d`).
+/// Threading this across [`AcousticModel::step`] calls is what makes inference O(1)
+/// per frame regardless of utterance length.
+pub struct StreamState {
+    h: Vec<Vec<f32>>,
 }
 
 /// logmel → in_proj → N blocks → CTC head. Pure Rust; candle-free at inference.
@@ -316,8 +323,17 @@ impl AcousticModel {
         })
     }
 
-    /// frames (`T × n_mels`) → logits (`T × VOCAB`).
-    pub fn forward(&self, frames: &[Vec<f32>]) -> Vec<Vec<f32>> {
+    /// A fresh (zeroed) streaming state for this model.
+    pub fn new_state(&self) -> StreamState {
+        StreamState {
+            h: vec![vec![0.0f32; self.cfg.d]; self.cfg.layers],
+        }
+    }
+
+    /// Streaming step: process `frames` (`T × n_mels`) → logits (`T × VOCAB`), threading
+    /// the per-block SSM state in `state`. Carrying `state` across calls is **identical**
+    /// to one `forward` over the concatenation — the model is fully causal (no lookahead).
+    pub fn step(&self, frames: &[Vec<f32>], state: &mut StreamState) -> Vec<Vec<f32>> {
         let mut x: Vec<Vec<f32>> = frames
             .iter()
             .map(|f| {
@@ -326,8 +342,8 @@ impl AcousticModel {
                 o
             })
             .collect();
-        for block in &self.blocks {
-            x = block.forward(&x);
+        for (bi, block) in self.blocks.iter().enumerate() {
+            x = block.forward_seq(&x, &mut state.h[bi]);
         }
         x.iter()
             .map(|h| {
@@ -336,6 +352,12 @@ impl AcousticModel {
                 o
             })
             .collect()
+    }
+
+    /// Batch forward over the whole sequence (fresh state). `frames T×n_mels → T×VOCAB`.
+    pub fn forward(&self, frames: &[Vec<f32>]) -> Vec<Vec<f32>> {
+        let mut state = self.new_state();
+        self.step(frames, &mut state)
     }
 }
 
@@ -375,6 +397,38 @@ mod tests {
         assert_eq!(logits.len(), 12);
         assert_eq!(logits[0].len(), VOCAB);
         assert!(logits.iter().flatten().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn streaming_step_matches_batch_forward() {
+        // The O(1) state carry must be exact: decoding in chunks (threading StreamState)
+        // equals one batch forward over the whole sequence.
+        let m = AcousticModel::random(Config::small(40), 7);
+        let frames: Vec<Vec<f32>> = (0..53)
+            .map(|i| {
+                (0..40)
+                    .map(|j| ((i * 3 + j) as f32 * 0.07).sin() * 0.4)
+                    .collect()
+            })
+            .collect();
+        let batch = m.forward(&frames);
+
+        let mut state = m.new_state();
+        let mut streamed: Vec<Vec<f32>> = Vec::new();
+        for chunk in frames.chunks(7) {
+            streamed.extend(m.step(chunk, &mut state));
+        }
+        assert_eq!(batch.len(), streamed.len());
+        let mut max = 0f32;
+        for (a, b) in batch.iter().zip(&streamed) {
+            for (x, y) in a.iter().zip(b) {
+                max = max.max((x - y).abs());
+            }
+        }
+        assert!(
+            max < 1e-6,
+            "chunked decode diverged from batch: max |Δ| = {max}"
+        );
     }
 
     #[test]

@@ -503,9 +503,7 @@ fn main() -> anyhow::Result<()> {
             t0.elapsed().as_secs_f64() * 1e3 / steps_done.max(1) as f64
         );
         if let Some(p) = &save_path {
-            println!(
-                "✅ checkpoint saved → {p} (safetensors; load via model::load_weights — TODO)"
-            );
+            println!("✅ checkpoint saved → {p} (run it: `vocalize --model {p} <audio>`)");
         }
         for (x, _, text) in train_set.iter().take(3) {
             let hyp: String = greedy_collapse(&model.forward(x)?.to_vec2::<f32>()?)

@@ -1,7 +1,8 @@
 //! Speech-to-text engine interface and implementations.
 
+use crate::decode::idx_to_char;
 use crate::dsp::MelFrontend;
-use crate::model::{ctc_greedy_decode, AcousticModel, Config};
+use crate::model::{ctc_greedy_decode, AcousticModel, Config, StreamState};
 use crate::whisper::Whisper;
 use std::path::Path;
 
@@ -97,6 +98,139 @@ impl SttEngine for AcousticEngine {
     }
     fn reset(&mut self) {
         self.buf.clear();
+    }
+}
+
+/// **Streaming** path: carries the SSM state across chunks (O(1)/frame), so it decodes
+/// *as audio arrives* instead of re-encoding the whole buffer. Each `push_audio`:
+/// computes only the new mel frames, `model.step`s them through the carried state, and
+/// greedy-collapses with a carried `prev` token — emitting committed chars immediately
+/// (the model is causal, so greedy output is final; no provisional tail to revise).
+pub struct SsmStreamingEngine {
+    fe: MelFrontend,
+    model: AcousticModel,
+    state: StreamState,
+    buf: Vec<f32>, // un-emitted audio tail (trimmed to the next frame boundary)
+    prev: usize,   // last argmax index, carried across chunks for repeat-collapse
+    text: String,  // committed transcript so far
+}
+
+const BLANK: usize = 0;
+
+impl SsmStreamingEngine {
+    fn from_model(model: AcousticModel) -> Self {
+        let fe = MelFrontend::new_16k();
+        let state = model.new_state();
+        Self {
+            fe,
+            model,
+            state,
+            buf: Vec::new(),
+            prev: usize::MAX,
+            text: String::new(),
+        }
+    }
+
+    /// Random (untrained) config-S model — gibberish until weights load.
+    pub fn new() -> Self {
+        Self::from_model(AcousticModel::random(
+            Config::small(MelFrontend::new_16k().n_mels),
+            0xABCD,
+        ))
+    }
+
+    /// Load a trained checkpoint (`bin/train --save` safetensors).
+    pub fn load(path: &str) -> anyhow::Result<Self> {
+        Ok(Self::from_model(AcousticModel::load_weights(path)?))
+    }
+}
+impl Default for SsmStreamingEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl SttEngine for SsmStreamingEngine {
+    fn push_audio(&mut self, samples: &[f32]) -> String {
+        self.buf.extend_from_slice(samples);
+        let nf = self.fe.n_frames(self.buf.len());
+        if nf == 0 {
+            return self.text.clone();
+        }
+        // `buf` starts at the next un-decoded frame boundary, so every frame here is new.
+        let feats = self.fe.logmel(&self.buf);
+        let logits = self.model.step(&feats, &mut self.state);
+        for row in &logits {
+            let mut best = 0usize;
+            let mut bv = f32::NEG_INFINITY;
+            for (i, &v) in row.iter().enumerate() {
+                if v > bv {
+                    bv = v;
+                    best = i;
+                }
+            }
+            if best != self.prev && best != BLANK {
+                if let Some(c) = idx_to_char(best) {
+                    self.text.push(c);
+                }
+            }
+            self.prev = best;
+        }
+        // Drop the consumed samples; the kept tail (< frame_len) seeds the next frame.
+        self.buf.drain(0..nf * self.fe.hop_len);
+        self.text.clone()
+    }
+
+    fn finalize(&mut self) -> String {
+        let out = self.text.clone();
+        // Reset for the next utterance.
+        self.buf.clear();
+        self.prev = usize::MAX;
+        self.text.clear();
+        self.state = self.model.new_state();
+        out
+    }
+
+    fn reset(&mut self) {
+        self.buf.clear();
+        self.prev = usize::MAX;
+        self.text.clear();
+        self.state = self.model.new_state();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio;
+
+    #[test]
+    fn streaming_equals_batch_text() {
+        // Same (seeded) weights: streaming chunk-by-chunk must produce the same text as
+        // the whole-buffer batch decode — the runtime's correctness contract.
+        let signal = audio::test_signal(1.0);
+        let mut be = AcousticEngine::new();
+        be.push_audio(&signal);
+        let batch = be.finalize();
+
+        let mut se = SsmStreamingEngine::new();
+        for chunk in signal.chunks(1600) {
+            se.push_audio(chunk);
+        }
+        let streamed = se.finalize();
+        assert_eq!(batch, streamed, "streaming text != batch text");
+    }
+
+    #[test]
+    fn streaming_is_chunk_size_invariant() {
+        let signal = audio::test_signal(0.7);
+        let run = |csz: usize| {
+            let mut e = SsmStreamingEngine::new();
+            for c in signal.chunks(csz) {
+                e.push_audio(c);
+            }
+            e.finalize()
+        };
+        assert_eq!(run(1600), run(317), "decode changed with chunk size");
     }
 }
 

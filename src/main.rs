@@ -1,37 +1,75 @@
-//! vocalize CLI — real transcription via Whisper (tiny.en, pure-Rust Candle, CPU).
+//! vocalize CLI.
 //!
-//!   cargo run --release                 # transcribes samples/jfk.wav
-//!   cargo run --release -- speech.wav    # any WAV (any rate/channels → 16 kHz mono)
-//!   cargo run --release -- --mic         # live microphone dictation
+//!   cargo run --release                         # Whisper transcribes samples/jfk.wav
+//!   cargo run --release -- speech.flac           # any audio (flac/mp3/ogg/wav → 16 kHz)
+//!   cargo run --release -- --mic                 # live dictation (Whisper)
+//!   cargo run --release -- --model m.safetensors speech.wav   # our trained SSM (file)
+//!   cargo run --release -- --model m.safetensors --mic        # our SSM, streaming
 //!
-//! Model dir defaults to ./models/whisper-tiny.en, override with $VOCALIZE_MODEL.
+//! With `--model <ckpt>` it runs the project's own trained SSM (streaming for `--mic`,
+//! batch for files); without it, Whisper (tiny.en). Whisper dir defaults to
+//! ./models/whisper-tiny.en, override with $VOCALIZE_MODEL.
 
 use std::time::Instant;
 use vocalize::audio;
-use vocalize::engine::{SttEngine, WhisperEngine};
+use vocalize::engine::{AcousticEngine, SsmStreamingEngine, SttEngine, WhisperEngine};
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    let model_dir =
-        std::env::var("VOCALIZE_MODEL").unwrap_or_else(|_| "models/whisper-tiny.en".to_string());
-    println!("Model:  {model_dir}");
+    let arg_val = |k: &str| args.windows(2).find(|w| w[0] == k).map(|w| w[1].clone());
+    let model_ckpt = arg_val("--model"); // trained custom-SSM safetensors checkpoint
+    let mic = args.iter().any(|a| a == "--mic");
+
+    // Positional audio path = first arg that isn't a flag or a flag's value.
+    let mut wav = None;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--model" => i += 2,
+            a if a.starts_with("--") => i += 1,
+            a => {
+                wav = Some(a.to_string());
+                break;
+            }
+        }
+    }
 
     let t_load = Instant::now();
-    let mut eng = WhisperEngine::load(&model_dir)?;
-    println!("Loaded model in {:.0} ms.", t_load.elapsed().as_secs_f32() * 1e3);
+    let mut eng: Box<dyn SttEngine> = if let Some(ckpt) = &model_ckpt {
+        println!("Model:  custom SSM checkpoint {ckpt}");
+        if mic {
+            Box::new(SsmStreamingEngine::load(ckpt)?)
+        } else {
+            Box::new(AcousticEngine::load(ckpt)?)
+        }
+    } else {
+        let dir = std::env::var("VOCALIZE_MODEL")
+            .unwrap_or_else(|_| "models/whisper-tiny.en".to_string());
+        println!("Model:  whisper {dir}");
+        Box::new(WhisperEngine::load(&dir)?)
+    };
+    println!(
+        "Loaded model in {:.0} ms.",
+        t_load.elapsed().as_secs_f32() * 1e3
+    );
 
-    if args.iter().any(|a| a == "--mic") {
-        return run_mic(&mut eng);
+    if mic {
+        run_mic(eng.as_mut())
+    } else {
+        run_file(eng.as_mut(), wav.as_deref().unwrap_or("samples/jfk.wav"))
     }
-    run_file(&mut eng, args.get(1).map(String::as_str).unwrap_or("samples/jfk.wav"))
 }
 
-/// Transcribe a WAV file and report latency / realtime factor.
-fn run_file(eng: &mut WhisperEngine, wav: &str) -> anyhow::Result<()> {
-    println!("Audio:  {wav}");
-    let signal = audio::read_wav_16k_mono(wav)?;
+/// Transcribe an audio file and report latency / realtime factor.
+fn run_file(eng: &mut dyn SttEngine, path: &str) -> anyhow::Result<()> {
+    println!("Audio:  {path}");
+    let signal = audio::read_audio_16k_mono(path)?;
     let secs = signal.len() as f32 / 16_000.0;
-    println!("Loaded: {} samples ({:.2}s @ 16 kHz mono)\n", signal.len(), secs);
+    println!(
+        "Loaded: {} samples ({:.2}s @ 16 kHz mono)\n",
+        signal.len(),
+        secs
+    );
 
     let t0 = Instant::now();
     for chunk in signal.chunks(16_000) {
@@ -51,9 +89,10 @@ fn run_file(eng: &mut WhisperEngine, wav: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Live microphone dictation loop: record an utterance (Enter to stop), transcribe,
-/// and either append the words or apply a voice command ("scratch that", "cap that").
-fn run_mic(eng: &mut WhisperEngine) -> anyhow::Result<()> {
+/// Live microphone dictation: record an utterance (Enter to stop), transcribe, and
+/// either append the words or apply a voice command ("scratch that", "cap that").
+/// Audio is fed in small chunks so a streaming engine shows partials as they commit.
+fn run_mic(eng: &mut dyn SttEngine) -> anyhow::Result<()> {
     use vocalize::commands::{parse_command, TextBuffer};
     use vocalize::mic;
 
@@ -72,13 +111,19 @@ fn run_mic(eng: &mut WhisperEngine) -> anyhow::Result<()> {
         }
 
         let t0 = Instant::now();
-        for chunk in pcm.chunks(16_000) {
-            let _ = eng.push_audio(chunk);
+        let mut partial = String::new();
+        for chunk in pcm.chunks(3200) {
+            // ~200 ms
+            let p = eng.push_audio(chunk);
+            if !p.is_empty() && p != partial {
+                partial = p;
+                mic::prompt(&format!("\r   … {partial}                    "));
+            }
         }
         let utterance = eng.finalize();
         let rt = secs / t0.elapsed().as_secs_f32();
         let utter = utterance.trim();
-        println!("   heard ({secs:.1}s, {rt:.0}x rt): {utter:?}");
+        println!("\r   heard ({secs:.1}s, {rt:.0}x rt): {utter:?}                    ");
 
         // A whole-utterance voice command edits the document; otherwise append words.
         if let Some(cmd) = parse_command(utter) {
