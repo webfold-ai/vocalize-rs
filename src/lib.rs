@@ -12,9 +12,12 @@
 pub mod audio;
 pub mod commands;
 pub mod ctc;
+pub mod dataset;
+pub mod decode;
 pub mod dsp;
 pub mod engine;
 pub mod mic;
 pub mod model;
+pub mod scan;
 pub mod streaming;
 pub mod whisper;
