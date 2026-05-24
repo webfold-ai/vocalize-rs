@@ -152,12 +152,15 @@ Entire stack in Rust, training included. The framework provides autograd + GPU f
   (log-space forward–backward; gradient matches finite differences; CTC row-sum identity
   holds). It returns `d(loss)/d(logits)`, injected as the gradient of the model's logit
   output node so the framework's autograd differentiates the model params.
-- **Autograd + GPU framework:** **candle** (recommended — already a dependency, has
-  autograd, `candle-nn` AdamW, CUDA backend, and `CustomOp` to inject the CTC gradient).
-  Fallback **burn + wgpu** if the 3060 box has no CUDA toolkit (wgpu uses Vulkan, no nvcc).
-  > **Prerequisite:** confirm the 3060 box toolchain — `nvcc`/CUDA toolkit → candle-cuda;
-  > else Vulkan → burn-wgpu; else candle-cpu (slow, last resort). (Memory: box had no
-  > torch/cmake/pip and tight disk — verify before committing to candle-cuda.)
+- **Framework: candle on CPU (the i5-1340P).** No NVIDIA anywhere. candle's CPU backend
+  (multi-threaded `gemm`, AVX2/FMA) trains this small model fine; autograd + `candle-nn`
+  AdamW + `CustomOp` for the CTC gradient all work on CPU (already demonstrated by
+  `src/bin/train.rs`). Inference is CPU too, so train and deploy on the same machine.
+  > **No GPU required.** A `cuda` feature exists purely as an *optional* accelerator if we
+  > ever want the full-LibriSpeech bootstrap on the separate 3060 box — not part of the
+  > default path. CPU feasibility (i5-1340P): Clay fine-tune = minutes–hours; LibriSpeech
+  > *subset* (10–50 h) bootstrap = ~minutes/epoch; full 960 h LibriSpeech = impractical on
+  > CPU, so we use a subset and lean on single-speaker fine-tuning.
 - **Model definition:** built in the chosen framework for training (autograd). Inference
   uses the hand-rolled `model.rs` forward on CPU; we **logit-match** it against the
   framework reference on held-out frames (same technique as the existing GGUF-compare
@@ -165,24 +168,27 @@ Entire stack in Rust, training included. The framework provides autograd + GPU f
 - **Streaming-consistent training:** apply the same `C`/`L` right-context mask in training
   as at inference, so we train the actual operating point, not a non-causal proxy.
 - **Optimizer:** AdamW, LR 3e-4, warmup 2k steps, cosine decay; weight decay 0.01.
-- **Precision:** bf16/fp16 mixed (3060 8 GB fits a ≤17 M model + activations easily).
-- **Schedule:** LibriSpeech pre-train → Clay fine-tune (lower LR, many epochs;
-  single-speaker overfit is the goal). Hours, not days, at config M.
+- **Precision:** f32 on CPU (candle CPU path). Model stays config S/M (~2–5 M) to keep
+  CPU training tractable.
+- **Schedule:** LibriSpeech *subset* (10–50 h) pre-train → Clay fine-tune (lower LR, many
+  epochs; single-speaker overfit is the goal). Hours on the i5, not a GPU job.
 - **Augmentation:** SpecAugment (time/freq masks) + speed perturb + noise/reverb,
   implemented as cheap tensor ops in the training pipeline.
 - **Checkpoint selection:** lowest WER on the gold eval set.
 
 **Status:**
 - CTC loss ✅ done & verified (`src/ctc.rs`, finite-difference checked).
-- Training loop ✅ closes end-to-end in pure Rust (`src/bin/train.rs`): candle autograd
-  through a diagonal-SSM model + CTC via `CustomOp1` + AdamW overfits a synthetic example
-  (loss 47.3 → 0.002, decodes the target). CPU now; `--features cuda` for the 3060.
-- GPU box: RTX 3060 + driver 580 present; **needs CUDA 12.6 toolkit + rustup installed**
-  (Ubuntu 24.04, no passwordless sudo — install command handed off).
+- Training loop ✅ closes end-to-end in pure Rust **on the i5-1340P CPU**
+  (`src/bin/train.rs`): candle autograd through a diagonal-SSM model + CTC via
+  `CustomOp1` + AdamW overfits a synthetic example (loss 47.3 → 0.002, decodes the
+  target). No GPU involved.
+- Hardware: **train + infer on the i5-1340P, CPU, no NVIDIA.** The 3060 box + `cuda`
+  feature stay available as an optional accelerator for a full-LibriSpeech bootstrap, but
+  are not on the default path.
 
-Next: scale `train.rs` to config M (§4) with streaming masking → data pipeline (§6:
-record Clay + Whisper auto-label) → LibriSpeech bootstrap → fine-tune → export → wire
-`SsmStreamingEngine` into `--mic`.
+Next: scale `train.rs` to config S/M (§4) with streaming masking → data pipeline (§6:
+record Clay + Whisper auto-label) → LibriSpeech-subset bootstrap → fine-tune → export →
+wire `SsmStreamingEngine` into `--mic`.
 
 ---
 
