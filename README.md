@@ -22,7 +22,7 @@ Transcript:
 | `whisper` | Whisper tiny.en inference in Candle (encoder→decoder, greedy, no-timestamps), pure Rust, CPU | ✅ **transcribes** |
 | `dsp` | log-mel / MFCC frontend (real FFT, no matmul) | ✅ real |
 | `audio` | WAV loader → 16 kHz mono (downmix + resample), synthetic signal | ✅ real |
-| `mic` | live capture via cpal → 16 kHz mono (feature `mic`; Linux needs `libasound2-dev`) | ✅ real |
+| `mic` | live capture by spawning a system recorder (pw-record/arecord/…) — **no audio lib linked** | ✅ real |
 | `streaming` | LocalAgreement self-revision (commit stable prefix, revise the tail) | ✅ real |
 | `commands` | voice-command editing — "scratch that", "new line", "cap that", … | ✅ real (tested) |
 | `engine` | `SttEngine` trait; `WhisperEngine` (real) + `AcousticEngine` (custom SSM, below) | ✅ real |
@@ -51,20 +51,22 @@ cargo run --release -- speech.wav    # any WAV (any rate/channels → 16 kHz mon
 cargo test --release                 # command-grammar + streaming unit tests
 ```
 
-### Live microphone (feature `mic`)
-
-Live dictation is behind the `mic` feature so the default build needs no audio
-system. On Linux it links ALSA, so building it requires `libasound2-dev`:
+### Live microphone
 
 ```sh
-sudo apt install libasound2-dev          # one-time (Debian/Ubuntu)
-cargo run --release --features mic -- --mic
+cargo run --release -- --mic
 ```
 
 Records each utterance until you press Enter, transcribes it, and applies voice
-commands ("scratch that", "cap that", …) to a running document. The device's native
-rate/format/channels are negotiated automatically (e.g. 44.1 kHz stereo F32) and
-downmixed + resampled to 16 kHz mono.
+commands ("scratch that", "cap that", …) to a running document.
+
+**No audio library is linked.** Instead of binding ALSA/PulseAudio (which would chain
+the build to `libasound2-dev` and the system's audio packaging), capture spawns a
+recorder that's already present and reads raw 16 kHz mono PCM from its stdout. The
+backend is auto-detected in this order — **pw-record → arecord → parecord → sox** —
+and can be forced with `$VOCALIZE_RECORDER`. So the whole project builds with zero
+system dependencies, and live mic works on any of ALSA/PipeWire/PulseAudio without a
+single C library on the link line.
 
 ## Two model paths
 

@@ -19,13 +19,8 @@ candle-transformers = "0.10"
 tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
 serde_json = "1"
 
-# Live microphone capture (Linux: links ALSA → needs libasound2-dev to build).
-# Optional so the WAV/transcription path builds with zero audio-system deps.
-cpal = { version = "0.17", optional = true }
-
-[features]
-# `--features mic` enables live microphone capture (requires libasound2-dev on Linux).
-mic = ["dep:cpal"]
+# Live mic capture spawns a system recorder (pw-record/arecord/…) and reads PCM from
+# its stdout — no audio library is linked, so there are no extra build/system deps.
 
 [profile.release]
 opt-level = 3

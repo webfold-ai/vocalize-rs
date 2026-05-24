@@ -2,7 +2,7 @@
 //!
 //!   cargo run --release                 # transcribes samples/jfk.wav
 //!   cargo run --release -- speech.wav    # any WAV (any rate/channels → 16 kHz mono)
-//!   cargo run --release --features mic -- --mic   # live microphone dictation
+//!   cargo run --release -- --mic         # live microphone dictation
 //!
 //! Model dir defaults to ./models/whisper-tiny.en, override with $VOCALIZE_MODEL.
 
@@ -21,18 +21,7 @@ fn main() -> anyhow::Result<()> {
     println!("Loaded model in {:.0} ms.", t_load.elapsed().as_secs_f32() * 1e3);
 
     if args.iter().any(|a| a == "--mic") {
-        #[cfg(feature = "mic")]
-        {
-            return run_mic(&mut eng);
-        }
-        #[cfg(not(feature = "mic"))]
-        {
-            eprintln!(
-                "--mic needs the `mic` feature: rebuild with `--features mic` \
-                 (requires libasound2-dev on Linux)."
-            );
-            std::process::exit(2);
-        }
+        return run_mic(&mut eng);
     }
     run_file(&mut eng, args.get(1).map(String::as_str).unwrap_or("samples/jfk.wav"))
 }
@@ -64,12 +53,11 @@ fn run_file(eng: &mut WhisperEngine, wav: &str) -> anyhow::Result<()> {
 
 /// Live microphone dictation loop: record an utterance (Enter to stop), transcribe,
 /// and either append the words or apply a voice command ("scratch that", "cap that").
-#[cfg(feature = "mic")]
 fn run_mic(eng: &mut WhisperEngine) -> anyhow::Result<()> {
     use vocalize::commands::{parse_command, TextBuffer};
     use vocalize::mic;
 
-    println!("Input:  {}", mic::default_input_info()?);
+    println!("Input:  via {} (no audio lib linked)", mic::backend_name()?);
     println!("\nLive dictation. Speak, then press [Enter] to transcribe. Ctrl-C to quit.");
     println!("Voice commands: \"scratch that\", \"new line\", \"cap that\", …\n");
 

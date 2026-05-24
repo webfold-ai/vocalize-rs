@@ -13,7 +13,6 @@ pub mod audio;
 pub mod commands;
 pub mod dsp;
 pub mod engine;
-#[cfg(feature = "mic")]
 pub mod mic;
 pub mod model;
 pub mod streaming;

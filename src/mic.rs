@@ -1,33 +1,63 @@
-//! Live microphone capture via cpal → 16 kHz mono f32, the format the STT engine
-//! wants. The device picks its own native rate/format/channels; we downmix to mono
-//! in the audio callback and resample to 16 kHz once capture stops.
+//! Live microphone capture with **no audio-library linkage**.
 //!
-//! Linux note: cpal links ALSA, so building this needs `libasound2-dev`.
+//! Linking ALSA/PulseAudio (what cpal does) chains the build to system C libraries
+//! and their packaging — exactly the kind of breakage we want to be immune to. So we
+//! don't link anything: we spawn whatever recorder is already on the system and read
+//! raw 16 kHz mono S16LE PCM from its stdout. The binary stays pure Rust and just
+//! reads bytes from a pipe.
+//!
+//! Backend is auto-detected (pw-record → arecord → parecord → sox); override with
+//! `$VOCALIZE_RECORDER`. Each is asked to emit 16 kHz mono S16LE, so resampling and
+//! downmixing happen in the (battle-tested) system tool, not here.
 
 use anyhow::{anyhow, Context, Result};
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
+use std::thread;
 
-/// Describe the default input device (name + native config), for a friendly banner.
-#[allow(deprecated)] // DeviceTrait::name is deprecated in 0.17 but adequate for a banner
-pub fn default_input_info() -> Result<String> {
-    let host = cpal::default_host();
-    let device = host.default_input_device().context("no default input device")?;
-    let name = device.name().unwrap_or_else(|_| "<unknown>".into());
-    let cfg = device
-        .default_input_config()
-        .context("no default input config")?;
-    Ok(format!(
-        "{name} — {} Hz, {} ch, {:?}",
-        cfg.sample_rate(),
-        cfg.channels(),
-        cfg.sample_format()
-    ))
+struct Backend {
+    prog: &'static str,
+    args: &'static [&'static str],
 }
 
-/// Record from the default input device until the user presses Enter, then return
-/// the captured audio as 16 kHz mono f32 in [-1, 1].
+/// Recorders that emit raw S16LE @ 16 kHz mono to stdout, most-reliable first.
+const BACKENDS: &[Backend] = &[
+    Backend { prog: "pw-record", args: &["--rate=16000", "--channels=1", "--format=s16", "-"] },
+    Backend { prog: "arecord", args: &["-q", "-f", "S16_LE", "-c", "1", "-r", "16000", "-t", "raw"] },
+    Backend { prog: "parecord", args: &["--rate=16000", "--channels=1", "--format=s16le", "--raw"] },
+    Backend {
+        prog: "sox",
+        args: &["-q", "-d", "-t", "raw", "-r", "16000", "-c", "1", "-b", "16", "-e", "signed-integer", "-"],
+    },
+];
+
+fn on_path(prog: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|paths| {
+        std::env::split_paths(&paths).any(|d| d.join(prog).is_file())
+    })
+}
+
+/// Pick the recorder: `$VOCALIZE_RECORDER` if set, else the first one found on PATH.
+fn pick_backend() -> Result<&'static Backend> {
+    if let Ok(name) = std::env::var("VOCALIZE_RECORDER") {
+        return BACKENDS
+            .iter()
+            .find(|b| b.prog == name)
+            .ok_or_else(|| anyhow!("VOCALIZE_RECORDER={name} is not one of: pw-record, arecord, parecord, sox"));
+    }
+    BACKENDS
+        .iter()
+        .find(|b| on_path(b.prog))
+        .ok_or_else(|| anyhow!("no recorder found on PATH (need one of: pw-record, arecord, parecord, sox)"))
+}
+
+/// Name of the recorder backend that will be used, for a banner.
+pub fn backend_name() -> Result<String> {
+    Ok(pick_backend()?.prog.to_string())
+}
+
+/// Record from the default input until the user presses Enter; return 16 kHz mono f32.
 pub fn record_until_enter() -> Result<Vec<f32>> {
     record_until(|| {
         let mut line = String::new();
@@ -35,74 +65,46 @@ pub fn record_until_enter() -> Result<Vec<f32>> {
     })
 }
 
-/// Record from the default input device until `stop` returns, then return the audio
-/// as 16 kHz mono f32. `stop` runs on the calling thread while capture proceeds on
-/// the audio thread; when it returns, the stream is torn down.
+/// Record until `stop` returns, then return the captured audio as 16 kHz mono f32 in
+/// [-1, 1]. The recorder runs as a child process; `stop` runs on the calling thread
+/// while a reader thread drains the child's stdout. When `stop` returns, the child is
+/// killed and the bytes decoded.
 pub fn record_until(stop: impl FnOnce()) -> Result<Vec<f32>> {
-    let host = cpal::default_host();
-    let device = host
-        .default_input_device()
-        .context("no default input device")?;
-    let supported = device
-        .default_input_config()
-        .context("no default input config")?;
-    let channels = supported.channels() as usize;
-    let src_rate = supported.sample_rate();
-    let sample_format = supported.sample_format();
-    let config: cpal::StreamConfig = supported.into();
+    let backend = pick_backend()?;
+    let mut child = Command::new(backend.prog)
+        .args(backend.args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("spawn recorder `{}`", backend.prog))?;
+    let mut stdout = child.stdout.take().expect("child stdout was piped");
 
-    // Mono samples accumulate here from the audio callback.
-    let buf = Arc::new(Mutex::new(Vec::<f32>::new()));
-    let err_fn = |e| eprintln!("input stream error: {e}");
-
-    // Downmix `channels`-interleaved samples (converted to f32) into mono.
-    macro_rules! mono_callback {
-        ($t:ty, $to_f32:expr) => {{
-            let buf = Arc::clone(&buf);
-            move |data: &[$t], _: &cpal::InputCallbackInfo| {
-                let mut b = buf.lock().unwrap();
-                b.reserve(data.len() / channels.max(1));
-                for frame in data.chunks(channels) {
-                    let sum: f32 = frame.iter().copied().map($to_f32).sum();
-                    b.push(sum / channels as f32);
+    let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let reader = {
+        let buf = Arc::clone(&buf);
+        thread::spawn(move || {
+            let mut chunk = [0u8; 8192];
+            loop {
+                match stdout.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.lock().unwrap().extend_from_slice(&chunk[..n]),
                 }
             }
-        }};
-    }
-
-    let stream = match sample_format {
-        cpal::SampleFormat::F32 => {
-            device.build_input_stream(&config, mono_callback!(f32, |s| s), err_fn, None)?
-        }
-        cpal::SampleFormat::I16 => device.build_input_stream(
-            &config,
-            mono_callback!(i16, |s| s as f32 / 32768.0),
-            err_fn,
-            None,
-        )?,
-        cpal::SampleFormat::U16 => device.build_input_stream(
-            &config,
-            mono_callback!(u16, |s| (s as f32 - 32768.0) / 32768.0),
-            err_fn,
-            None,
-        )?,
-        cpal::SampleFormat::I32 => device.build_input_stream(
-            &config,
-            mono_callback!(i32, |s| s as f32 / 2_147_483_648.0),
-            err_fn,
-            None,
-        )?,
-        other => return Err(anyhow!("unsupported input sample format {other:?}")),
+        })
     };
 
-    stream.play().context("start input stream")?;
-    stop(); // blocks (e.g. on Enter) while audio fills `buf`
-    drop(stream); // stop capture (audio thread releases its buffer handle)
+    stop(); // blocks (e.g. on Enter) while audio accumulates
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = reader.join();
 
-    // Lock and copy the captured mono samples out — race-free regardless of how the
-    // backend tears down the callback thread.
-    let mono = buf.lock().map_err(|_| anyhow!("capture buffer poisoned"))?.clone();
-    Ok(crate::audio::resample_to_16k(&mono, src_rate))
+    let bytes = buf.lock().map_err(|_| anyhow!("capture buffer poisoned"))?;
+    // S16LE → f32 in [-1, 1].
+    let samples = bytes
+        .chunks_exact(2)
+        .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0)
+        .collect();
+    Ok(samples)
 }
 
 /// Print a prompt without a trailing newline and flush, so it appears immediately.
