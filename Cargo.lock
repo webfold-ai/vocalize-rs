@@ -1968,6 +1968,7 @@ dependencies = [
  "candle-transformers",
  "hound",
  "realfft",
+ "safetensors 0.4.5",
  "serde_json",
  "symphonia",
  "tokenizers 0.21.4",

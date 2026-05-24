@@ -1,7 +1,7 @@
 //! Speech-to-text engine interface and implementations.
 
 use crate::dsp::MelFrontend;
-use crate::model::{ctc_greedy_decode, AcousticModel};
+use crate::model::{ctc_greedy_decode, AcousticModel, Config};
 use crate::whisper::Whisper;
 use std::path::Path;
 
@@ -23,7 +23,10 @@ pub struct FrontendEngine {
 
 impl FrontendEngine {
     pub fn new() -> Self {
-        Self { fe: MelFrontend::new_16k(), buf: Vec::new() }
+        Self {
+            fe: MelFrontend::new_16k(),
+            buf: Vec::new(),
+        }
     }
 }
 impl Default for FrontendEngine {
@@ -55,10 +58,24 @@ pub struct AcousticEngine {
 }
 
 impl AcousticEngine {
+    /// Random (untrained) config-S model — output is gibberish until weights load.
     pub fn new() -> Self {
         let fe = MelFrontend::new_16k();
-        let model = AcousticModel::random(fe.n_mels, 128, 0xABCD);
-        Self { fe, model, buf: Vec::new() }
+        let model = AcousticModel::random(Config::small(fe.n_mels), 0xABCD);
+        Self {
+            fe,
+            model,
+            buf: Vec::new(),
+        }
+    }
+
+    /// Load a trained checkpoint (`bin/train --save` safetensors).
+    pub fn load(path: &str) -> anyhow::Result<Self> {
+        Ok(Self {
+            fe: MelFrontend::new_16k(),
+            model: AcousticModel::load_weights(path)?,
+            buf: Vec::new(),
+        })
     }
 }
 impl Default for AcousticEngine {
@@ -93,7 +110,10 @@ pub struct WhisperEngine {
 
 impl WhisperEngine {
     pub fn load(dir: impl AsRef<Path>) -> anyhow::Result<Self> {
-        Ok(Self { model: Whisper::load(dir)?, buf: Vec::new() })
+        Ok(Self {
+            model: Whisper::load(dir)?,
+            buf: Vec::new(),
+        })
     }
 }
 

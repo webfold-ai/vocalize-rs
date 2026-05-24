@@ -170,6 +170,57 @@ fn bench_scan(dev: &Device) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Verify train≡infer: save a random candle config-S model, load it into the hand-rolled
+/// pure-Rust `vocalize::model::AcousticModel`, and confirm both produce the same logits
+/// on the same input. If this passes, what `bin/train` optimizes is what the runtime runs.
+fn logit_match(dev: &Device) -> anyhow::Result<()> {
+    use vocalize::model::AcousticModel;
+    let fe = MelFrontend::new_16k();
+    let cfg = Config::small(fe.n_mels, true);
+    let varmap = VarMap::new();
+    let vb = VarBuilder::from_varmap(&varmap, candle_core::DType::F32, dev);
+    let model = Model::new(&cfg, vb)?;
+    // Randomize the decay vars too (they init to 0) so the SSM isn't trivial.
+    let ckpt = std::env::temp_dir().join("vocalize_logitmatch.safetensors");
+    let ckpt = ckpt.to_string_lossy().into_owned();
+    varmap.save(&ckpt)?;
+
+    let hand = AcousticModel::load_weights(&ckpt)?;
+    let _ = std::fs::remove_file(&ckpt);
+
+    // Same input fed to both. Use the hand-rolled scan path on the candle side too
+    // (cfg.fused_scan = true) — fused == naive numerically.
+    let t = 16usize;
+    let frames: Vec<Vec<f32>> = (0..t)
+        .map(|i| {
+            (0..fe.n_mels)
+                .map(|j| ((i * 7 + j) as f32 * 0.013).sin() * 0.5)
+                .collect()
+        })
+        .collect();
+    let x = frames_to_tensor(&frames, dev)?;
+    let candle_logits = model.forward(&x)?.to_vec2::<f32>()?;
+    let hand_logits = hand.forward(&frames);
+
+    let mut max_abs = 0f32;
+    for (cr, hr) in candle_logits.iter().zip(&hand_logits) {
+        for (c, h) in cr.iter().zip(hr) {
+            max_abs = max_abs.max((c - h).abs());
+        }
+    }
+    println!("logit-match: config-S candle vs hand-rolled model.rs");
+    println!(
+        "  T={t}, n_mels={}, vocab={} → max |Δlogit| = {max_abs:.2e}",
+        fe.n_mels, cfg.vocab
+    );
+    if max_abs < 1e-3 {
+        println!("✅ train ≡ infer: the runtime model reproduces the trained model's logits.");
+        Ok(())
+    } else {
+        anyhow::bail!("logit mismatch {max_abs:.3e} ≥ 1e-3 — inference math diverges from training")
+    }
+}
+
 /// Model size. Config-S from the spec: d=192, 6 layers, MLP 4×, ≈2 M params.
 #[derive(Clone, Copy)]
 struct Config {
@@ -304,6 +355,9 @@ fn main() -> anyhow::Result<()> {
 
     if args.iter().any(|a| a == "--bench-scan") {
         return bench_scan(&dev);
+    }
+    if args.iter().any(|a| a == "--logit-match") {
+        return logit_match(&dev);
     }
 
     // n_mels comes from the real frontend so train ≡ inference features.

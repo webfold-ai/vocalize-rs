@@ -6,7 +6,7 @@
 //! "transcript stabilizes a beat behind your voice" behavior.
 
 use crate::dsp::MelFrontend;
-use crate::model::{ctc_greedy_decode, AcousticModel};
+use crate::model::{ctc_greedy_decode, AcousticModel, Config};
 
 pub struct StreamingSession {
     fe: MelFrontend,
@@ -19,8 +19,14 @@ pub struct StreamingSession {
 impl StreamingSession {
     pub fn new() -> Self {
         let fe = MelFrontend::new_16k();
-        let model = AcousticModel::random(fe.n_mels, 128, 0xABCD);
-        Self { fe, model, audio: Vec::new(), prev_hyp: String::new(), committed: 0 }
+        let model = AcousticModel::random(Config::small(fe.n_mels), 0xABCD);
+        Self {
+            fe,
+            model,
+            audio: Vec::new(),
+            prev_hyp: String::new(),
+            committed: 0,
+        }
     }
 
     /// Feed an audio chunk. Returns `(committed_text, provisional_tail)`.

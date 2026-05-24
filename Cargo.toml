@@ -23,6 +23,8 @@ candle-transformers = "0.10"
 # never call — so the inference path stays pure Rust.
 tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
 serde_json = "1"
+# Read trained checkpoints at inference without pulling candle into the runtime path.
+safetensors = "0.4"
 
 # Live mic capture spawns a system recorder (pw-record/arecord/…) and reads PCM from
 # its stdout — no audio library is linked, so there are no extra build/system deps.
