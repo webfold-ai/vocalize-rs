@@ -11,6 +11,7 @@
 
 pub mod audio;
 pub mod commands;
+pub mod ctc;
 pub mod dsp;
 pub mod engine;
 pub mod mic;

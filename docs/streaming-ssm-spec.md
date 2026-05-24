@@ -143,25 +143,37 @@ flowchart TD
 
 ---
 
-## 7. Training recipe
+## 7. Training recipe — **pure Rust** (decided)
 
-> **Decision needed (one open item):** train in **PyTorch on the RTX 3060**, then export
-> weights → safetensors → load into the pure-Rust CPU inference path. Rationale: mature
-> CTC loss, autograd, SpecAugment, and data loading; the *shipping artifact* (CPU
-> inference) stays 100 % Rust, which is the real constraint. Pure-Rust training (candle/
-> burn) is possible but immature for CTC+audio and would add weeks. **Recommend
-> PyTorch-train / Rust-infer unless you want training in Rust too.**
+Entire stack in Rust, training included. The framework provides autograd + GPU for the
+**model**; the **CTC loss** is our own (the Rust ecosystem has none).
 
-- **Loss:** `CTCLoss` (char targets).
-- **Streaming-consistent training:** apply the same `C`/`L` masking in training as
-  inference (limit right context to `L` frames) so train ≈ deploy. Train the operating
-  point, don't retrofit it.
+- **CTC loss + gradient:** implemented and numerically verified in `src/ctc.rs`
+  (log-space forward–backward; gradient matches finite differences; CTC row-sum identity
+  holds). It returns `d(loss)/d(logits)`, injected as the gradient of the model's logit
+  output node so the framework's autograd differentiates the model params.
+- **Autograd + GPU framework:** **candle** (recommended — already a dependency, has
+  autograd, `candle-nn` AdamW, CUDA backend, and `CustomOp` to inject the CTC gradient).
+  Fallback **burn + wgpu** if the 3060 box has no CUDA toolkit (wgpu uses Vulkan, no nvcc).
+  > **Prerequisite:** confirm the 3060 box toolchain — `nvcc`/CUDA toolkit → candle-cuda;
+  > else Vulkan → burn-wgpu; else candle-cpu (slow, last resort). (Memory: box had no
+  > torch/cmake/pip and tight disk — verify before committing to candle-cuda.)
+- **Model definition:** built in the chosen framework for training (autograd). Inference
+  uses the hand-rolled `model.rs` forward on CPU; we **logit-match** it against the
+  framework reference on held-out frames (same technique as the existing GGUF-compare
+  harness) to guarantee train≡infer. Native **safetensors** export → `load_weights`.
+- **Streaming-consistent training:** apply the same `C`/`L` right-context mask in training
+  as at inference, so we train the actual operating point, not a non-causal proxy.
 - **Optimizer:** AdamW, LR 3e-4, warmup 2k steps, cosine decay; weight decay 0.01.
-- **Precision:** bf16/fp16 mixed (3060 8 GB — a ≤17 M model + activations fits easily,
-  large batches OK).
-- **Schedule:** LibriSpeech pre-train to convergence, then Clay fine-tune (lower LR,
-  many epochs — single-speaker overfit is fine). Hours, not days, at config M.
+- **Precision:** bf16/fp16 mixed (3060 8 GB fits a ≤17 M model + activations easily).
+- **Schedule:** LibriSpeech pre-train → Clay fine-tune (lower LR, many epochs;
+  single-speaker overfit is the goal). Hours, not days, at config M.
+- **Augmentation:** SpecAugment (time/freq masks) + speed perturb + noise/reverb,
+  implemented as cheap tensor ops in the training pipeline.
 - **Checkpoint selection:** lowest WER on the gold eval set.
+
+**Status:** CTC loss ✅ done & verified. Next: confirm GPU toolchain → stand up the
+candle (or burn) model + training loop → data pipeline (§6).
 
 ---
 
