@@ -172,8 +172,17 @@ Entire stack in Rust, training included. The framework provides autograd + GPU f
   implemented as cheap tensor ops in the training pipeline.
 - **Checkpoint selection:** lowest WER on the gold eval set.
 
-**Status:** CTC loss ✅ done & verified. Next: confirm GPU toolchain → stand up the
-candle (or burn) model + training loop → data pipeline (§6).
+**Status:**
+- CTC loss ✅ done & verified (`src/ctc.rs`, finite-difference checked).
+- Training loop ✅ closes end-to-end in pure Rust (`src/bin/train.rs`): candle autograd
+  through a diagonal-SSM model + CTC via `CustomOp1` + AdamW overfits a synthetic example
+  (loss 47.3 → 0.002, decodes the target). CPU now; `--features cuda` for the 3060.
+- GPU box: RTX 3060 + driver 580 present; **needs CUDA 12.6 toolkit + rustup installed**
+  (Ubuntu 24.04, no passwordless sudo — install command handed off).
+
+Next: scale `train.rs` to config M (§4) with streaming masking → data pipeline (§6:
+record Clay + Whisper auto-label) → LibriSpeech bootstrap → fine-tune → export → wire
+`SsmStreamingEngine` into `--mic`.
 
 ---
 

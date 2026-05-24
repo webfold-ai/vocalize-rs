@@ -22,6 +22,11 @@ serde_json = "1"
 # Live mic capture spawns a system recorder (pw-record/arecord/…) and reads PCM from
 # its stdout — no audio library is linked, so there are no extra build/system deps.
 
+[features]
+# GPU training on the 3060: `cargo build --release --bin train --features cuda`
+# (needs the CUDA toolkit / nvcc on that box). CPU inference path is unaffected.
+cuda = ["candle-core/cuda", "candle-nn/cuda", "candle-transformers/cuda"]
+
 [profile.release]
 opt-level = 3
 lto = "thin"
