@@ -28,9 +28,7 @@ pub fn read_wav(path: &str) -> anyhow::Result<Vec<f32>> {
             .samples::<i32>()
             .map(|s| s.unwrap_or(0) as f32 / i16::MAX as f32)
             .collect(),
-        hound::SampleFormat::Float => {
-            reader.samples::<f32>().map(|s| s.unwrap_or(0.0)).collect()
-        }
+        hound::SampleFormat::Float => reader.samples::<f32>().map(|s| s.unwrap_or(0.0)).collect(),
     };
     Ok(samples)
 }
@@ -69,6 +67,79 @@ pub fn read_wav_16k_mono(path: &str) -> anyhow::Result<Vec<f32>> {
     Ok(resample_to_16k(&mono, spec.sample_rate))
 }
 
+/// Decode **any** symphonia-supported file (flac, mp3, ogg/vorbis, wav, m4a/aac/alac)
+/// to 16 kHz **mono** f32 in [-1, 1] — so a training corpus loads via `--manifest`
+/// without converting to WAV first. Channels are averaged; the source rate is linearly
+/// resampled to 16 kHz. Pure Rust, no C decoder.
+pub fn read_audio_16k_mono(path: &str) -> anyhow::Result<Vec<f32>> {
+    use symphonia::core::audio::SampleBuffer;
+    use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
+    use symphonia::core::errors::Error as SymErr;
+    use symphonia::core::formats::FormatOptions;
+    use symphonia::core::io::MediaSourceStream;
+    use symphonia::core::meta::MetadataOptions;
+    use symphonia::core::probe::Hint;
+
+    let file = std::fs::File::open(path)?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    if let Some(ext) = std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+    {
+        hint.with_extension(ext);
+    }
+    let probed = symphonia::default::get_probe().format(
+        &hint,
+        mss,
+        &FormatOptions::default(),
+        &MetadataOptions::default(),
+    )?;
+    let mut format = probed.format;
+    let track = format
+        .tracks()
+        .iter()
+        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+        .ok_or_else(|| anyhow::anyhow!("{path}: no decodable audio track"))?;
+    let track_id = track.id;
+    let src_rate = track.codec_params.sample_rate.unwrap_or(16_000);
+    let mut decoder =
+        symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())?;
+
+    let mut mono: Vec<f32> = Vec::new();
+    loop {
+        let packet = match format.next_packet() {
+            Ok(p) => p,
+            Err(SymErr::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(_) => break, // end of stream / unrecoverable — stop with what we have
+        };
+        if packet.track_id() != track_id {
+            continue;
+        }
+        match decoder.decode(&packet) {
+            Ok(audio_buf) => {
+                let spec = *audio_buf.spec();
+                let ch = spec.channels.count().max(1);
+                let mut sbuf = SampleBuffer::<f32>::new(audio_buf.capacity() as u64, spec);
+                sbuf.copy_interleaved_ref(audio_buf);
+                if ch == 1 {
+                    mono.extend_from_slice(sbuf.samples());
+                } else {
+                    for frame in sbuf.samples().chunks(ch) {
+                        mono.push(frame.iter().sum::<f32>() / ch as f32);
+                    }
+                }
+            }
+            Err(SymErr::DecodeError(_)) => continue, // skip a bad packet, keep going
+            Err(_) => break,
+        }
+    }
+    if mono.is_empty() {
+        anyhow::bail!("{path}: decoded zero samples");
+    }
+    Ok(resample_to_16k(&mono, src_rate))
+}
+
 /// Linear-interpolation resample of mono audio to 16 kHz (used by the WAV loader;
 /// live mic capture asks the system recorder for 16 kHz directly).
 fn resample_to_16k(input: &[f32], src_rate: u32) -> Vec<f32> {
@@ -88,4 +159,28 @@ fn resample_to_16k(input: &[f32], src_rate: u32) -> Vec<f32> {
             a + (b - a) * frac
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn symphonia_decodes_wav_like_hound() {
+        // The pure-Rust decoder must agree with the hound WAV path on a real clip.
+        let p = "samples/jfk.wav";
+        let sym = read_audio_16k_mono(p).unwrap();
+        let hnd = read_wav_16k_mono(p).unwrap();
+        assert!(!sym.is_empty(), "decoded zero samples");
+        assert!(
+            (sym.len() as i64 - hnd.len() as i64).abs() <= 2,
+            "length mismatch: symphonia {} vs hound {}",
+            sym.len(),
+            hnd.len()
+        );
+        assert!(
+            sym.iter().all(|s| s.abs() <= 1.001),
+            "samples out of [-1,1]"
+        );
+    }
 }

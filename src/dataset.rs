@@ -8,7 +8,7 @@
 //! `a–z`, space, apostrophe — casing/punctuation are an application-layer concern,
 //! restored later by `commands`).
 
-use crate::audio::read_wav_16k_mono;
+use crate::audio::read_audio_16k_mono;
 use crate::decode::char_to_idx;
 use crate::dsp::MelFrontend;
 use anyhow::{Context, Result};
@@ -71,7 +71,7 @@ pub fn load_manifest(path: &str) -> Result<Vec<(String, String)>> {
 pub fn load_examples(manifest: &str, fe: &MelFrontend) -> Result<Vec<Example>> {
     let mut examples = Vec::new();
     for (wav, raw) in load_manifest(manifest)? {
-        let signal = match read_wav_16k_mono(&wav) {
+        let signal = match read_audio_16k_mono(&wav) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("  skip {wav}: {e}");

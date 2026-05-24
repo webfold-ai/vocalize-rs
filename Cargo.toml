@@ -8,6 +8,11 @@ description = "Local, real-time, pure-Rust speech-to-text dictation (CPU)"
 realfft = "3"
 hound = "3.5"
 anyhow = "1"
+# Pure-Rust multi-format audio decode (flac/mp3/ogg/wav/m4a) so a training corpus
+# loads via --manifest without conversion. No C — keeps the build pure-Rust.
+symphonia = { version = "0.5", default-features = false, features = [
+    "flac", "mp3", "wav", "pcm", "ogg", "vorbis", "isomp4", "aac", "alac",
+] }
 
 # Real ASR inference, pure Rust (no Python/C++ kernels). CPU.
 candle-core = "0.10"
