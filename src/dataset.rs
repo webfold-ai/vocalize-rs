@@ -107,6 +107,65 @@ pub fn load_examples(manifest: &str, fe: &MelFrontend) -> Result<Vec<Example>> {
     Ok(examples)
 }
 
+/// Global per-channel CMVN stats over every frame in `examples`: `(mean, inv_std)`.
+pub fn compute_cmvn(examples: &[Example], n_mels: usize) -> (Vec<f32>, Vec<f32>) {
+    let (mut sum, mut sq) = (vec![0f64; n_mels], vec![0f64; n_mels]);
+    let mut count = 0u64;
+    for e in examples {
+        for f in &e.frames {
+            for m in 0..n_mels {
+                sum[m] += f[m] as f64;
+                sq[m] += (f[m] as f64) * (f[m] as f64);
+            }
+            count += 1;
+        }
+    }
+    let n = count.max(1) as f64;
+    let mut mean = vec![0f32; n_mels];
+    let mut inv_std = vec![1f32; n_mels];
+    for m in 0..n_mels {
+        let mu = sum[m] / n;
+        let var = (sq[m] / n - mu * mu).max(1e-8);
+        mean[m] = mu as f32;
+        inv_std[m] = (1.0 / var.sqrt()) as f32;
+    }
+    (mean, inv_std)
+}
+
+/// Normalize every frame in place: `(x - mean) * inv_std` per channel.
+pub fn apply_cmvn(examples: &mut [Example], mean: &[f32], inv_std: &[f32]) {
+    for e in examples.iter_mut() {
+        for f in e.frames.iter_mut() {
+            for m in 0..f.len() {
+                f[m] = (f[m] - mean[m]) * inv_std[m];
+            }
+        }
+    }
+}
+
+/// Persist CMVN stats next to a checkpoint (JSON sidecar, e.g. `model.safetensors.norm`).
+pub fn save_cmvn(path: &str, mean: &[f32], inv_std: &[f32]) -> Result<()> {
+    let v = serde_json::json!({ "mean": mean, "inv_std": inv_std });
+    std::fs::write(path, serde_json::to_vec_pretty(&v)?)
+        .with_context(|| format!("writing {path}"))?;
+    Ok(())
+}
+
+/// Load CMVN stats written by [`save_cmvn`]; `None` if the file is absent/invalid.
+pub fn load_cmvn(path: &str) -> Option<(Vec<f32>, Vec<f32>)> {
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    let col = |k: &str| -> Option<Vec<f32>> {
+        Some(
+            v.get(k)?
+                .as_array()?
+                .iter()
+                .filter_map(|x| x.as_f64().map(|f| f as f32))
+                .collect(),
+        )
+    };
+    Some((col("mean")?, col("inv_std")?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

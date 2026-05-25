@@ -70,10 +70,14 @@ impl AcousticEngine {
         }
     }
 
-    /// Load a trained checkpoint (`bin/train --save` safetensors).
+    /// Load a trained checkpoint (`bin/train --save` safetensors) + its CMVN sidecar.
     pub fn load(path: &str) -> anyhow::Result<Self> {
+        let mut fe = MelFrontend::new_16k();
+        if let Some((mean, inv)) = crate::dataset::load_cmvn(&format!("{path}.norm")) {
+            fe.set_cmvn(mean, inv);
+        }
         Ok(Self {
-            fe: MelFrontend::new_16k(),
+            fe,
             model: AcousticModel::load_weights(path)?,
             buf: Vec::new(),
         })
@@ -118,8 +122,7 @@ pub struct SsmStreamingEngine {
 const BLANK: usize = 0;
 
 impl SsmStreamingEngine {
-    fn from_model(model: AcousticModel) -> Self {
-        let fe = MelFrontend::new_16k();
+    fn from_model(model: AcousticModel, fe: MelFrontend) -> Self {
         let state = model.new_state();
         Self {
             fe,
@@ -133,15 +136,18 @@ impl SsmStreamingEngine {
 
     /// Random (untrained) config-S model — gibberish until weights load.
     pub fn new() -> Self {
-        Self::from_model(AcousticModel::random(
-            Config::small(MelFrontend::new_16k().n_mels),
-            0xABCD,
-        ))
+        let fe = MelFrontend::new_16k();
+        Self::from_model(AcousticModel::random(Config::small(fe.n_mels), 0xABCD), fe)
     }
 
-    /// Load a trained checkpoint (`bin/train --save` safetensors).
+    /// Load a trained checkpoint (`bin/train --save` safetensors) + its CMVN sidecar.
+    /// Global CMVN keeps streaming (per-chunk) features identical to training.
     pub fn load(path: &str) -> anyhow::Result<Self> {
-        Ok(Self::from_model(AcousticModel::load_weights(path)?))
+        let mut fe = MelFrontend::new_16k();
+        if let Some((mean, inv)) = crate::dataset::load_cmvn(&format!("{path}.norm")) {
+            fe.set_cmvn(mean, inv);
+        }
+        Ok(Self::from_model(AcousticModel::load_weights(path)?, fe))
     }
 }
 impl Default for SsmStreamingEngine {

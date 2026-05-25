@@ -13,6 +13,10 @@ pub struct MelFrontend {
     pub n_mfcc: usize,
     window: Vec<f32>,
     mel_fb: Vec<Vec<f32>>, // n_mels x (n_fft/2 + 1)
+    /// Optional global CMVN: per-channel (mean, inv_std). When set, `logmel` returns
+    /// `(logmel - mean) * inv_std` so train and (streaming) inference see identically
+    /// normalized features. Fixed global stats keep per-frame streaming consistent.
+    cmvn: Option<(Vec<f32>, Vec<f32>)>,
 }
 
 impl MelFrontend {
@@ -26,7 +30,22 @@ impl MelFrontend {
         let n_mfcc = 13;
         let window = hann(frame_len);
         let mel_fb = mel_filterbank(n_mels, n_fft, sample_rate, 0.0, 8_000.0);
-        Self { sample_rate, frame_len, hop_len, n_fft, n_mels, n_mfcc, window, mel_fb }
+        Self {
+            sample_rate,
+            frame_len,
+            hop_len,
+            n_fft,
+            n_mels,
+            n_mfcc,
+            window,
+            mel_fb,
+            cmvn: None,
+        }
+    }
+
+    /// Install global CMVN stats (per mel channel) so `logmel` normalizes its output.
+    pub fn set_cmvn(&mut self, mean: Vec<f32>, inv_std: Vec<f32>) {
+        self.cmvn = Some((mean, inv_std));
     }
 
     pub fn n_frames(&self, n_samples: usize) -> usize {
@@ -65,6 +84,11 @@ impl MelFrontend {
                     e += self.mel_fb[m][b] * spec[b].norm_sqr();
                 }
                 frame[m] = (e + 1e-10).ln();
+            }
+            if let Some((mean, inv)) = &self.cmvn {
+                for m in 0..self.n_mels {
+                    frame[m] = (frame[m] - mean[m]) * inv[m];
+                }
             }
             out.push(frame);
         }
@@ -136,8 +160,7 @@ fn dct_matrix(n_mfcc: usize, n_mels: usize) -> Vec<Vec<f32>> {
     let mut d = vec![vec![0.0f32; n_mels]; n_mfcc];
     for k in 0..n_mfcc {
         for n in 0..n_mels {
-            d[k][n] =
-                (std::f32::consts::PI / n_mels as f32 * (n as f32 + 0.5) * k as f32).cos();
+            d[k][n] = (std::f32::consts::PI / n_mels as f32 * (n as f32 + 0.5) * k as f32).cos();
         }
     }
     d

@@ -387,11 +387,15 @@ fn main() -> anyhow::Result<()> {
         params as f64 / 1e6
     );
 
+    // Input normalization (CMVN): on by default, --no-cmvn disables it (for A/B).
+    let use_cmvn = !args.iter().any(|a| a == "--no-cmvn");
+    let mut cmvn: Option<(Vec<f32>, Vec<f32>)> = None;
+
     // Build the training set: real (audio,text) clips from a manifest, else a synthetic
     // smoke batch. Each entry is (logmel tensor [T,n_mels], CTC label ids).
     let train_set: Vec<(Tensor, Vec<usize>, String)> = if let Some(m) = &manifest {
-        println!("\ndata: manifest {m} (frontend: {} mels)", fe.n_mels);
-        let exs = dataset::load_examples(m, &fe)?;
+        println!("\ndata: manifest {m} ({} mels, cmvn={use_cmvn})", fe.n_mels);
+        let mut exs = dataset::load_examples(m, &fe)?;
         if exs.is_empty() {
             anyhow::bail!("no usable examples in {m}");
         }
@@ -401,9 +405,18 @@ fn main() -> anyhow::Result<()> {
             exs.len(),
             frames as f32 * 0.01
         );
+        if use_cmvn {
+            // Global per-channel mean/inv-std over the training set; applied here and
+            // saved next to the checkpoint so (streaming) inference normalizes identically.
+            let (mean, inv) = dataset::compute_cmvn(&exs, fe.n_mels);
+            dataset::apply_cmvn(&mut exs, &mean, &inv);
+            if let Some(p) = &save_path {
+                dataset::save_cmvn(&format!("{p}.norm"), &mean, &inv)?;
+            }
+            cmvn = Some((mean, inv));
+        }
         exs.iter()
             .map(|e| {
-                println!("   {} ({} frames) → {:?}", e.source, e.frames.len(), e.text);
                 Ok((
                     frames_to_tensor(&e.frames, &dev)?,
                     e.labels.clone(),
@@ -438,7 +451,10 @@ fn main() -> anyhow::Result<()> {
         // ---- Corpus training: minibatched SGD over epochs, shuffled each epoch ----
         let eval_set: Vec<(Tensor, Vec<usize>, String)> = match &eval_manifest {
             Some(m) => {
-                let exs = dataset::load_examples(m, &fe)?;
+                let mut exs = dataset::load_examples(m, &fe)?;
+                if let Some((mean, inv)) = &cmvn {
+                    dataset::apply_cmvn(&mut exs, mean, inv); // same stats as train
+                }
                 println!("eval:   {} clips from {m}", exs.len());
                 exs.iter()
                     .map(|e| {
