@@ -64,6 +64,46 @@ pub fn scan_backward(
     (grad_a, grad_u)
 }
 
+/// Batched forward over `b` independent sequences (`u`/out: `b·t·d`, `a` shared `d`).
+pub fn scan_forward_batch(a: &[f32], u: &[f32], b: usize, t: usize, d: usize) -> Vec<f32> {
+    let mut h = vec![0.0f32; b * t * d];
+    for bi in 0..b {
+        let off = bi * t * d;
+        h[off..off + t * d].copy_from_slice(&scan_forward(a, &u[off..off + t * d], t, d));
+    }
+    h
+}
+
+/// Batched backward; `grad_a` is summed over the batch (a is shared), `grad_u` per element.
+pub fn scan_backward_batch(
+    a: &[f32],
+    u: &[f32],
+    h: &[f32],
+    grad_h: &[f32],
+    b: usize,
+    t: usize,
+    d: usize,
+) -> (Vec<f32>, Vec<f32>) {
+    let mut grad_a = vec![0.0f32; d];
+    let mut grad_u = vec![0.0f32; b * t * d];
+    for bi in 0..b {
+        let o = bi * t * d;
+        let (ga, gu) = scan_backward(
+            a,
+            &u[o..o + t * d],
+            &h[o..o + t * d],
+            &grad_h[o..o + t * d],
+            t,
+            d,
+        );
+        for j in 0..d {
+            grad_a[j] += ga[j];
+        }
+        grad_u[o..o + t * d].copy_from_slice(&gu);
+    }
+    (grad_a, grad_u)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -128,5 +168,25 @@ mod tests {
             max_err = max_err.max((num - gu[i]).abs());
         }
         assert!(max_err < 1e-2, "max grad error {max_err} too large");
+    }
+
+    #[test]
+    fn batched_equals_per_sequence() {
+        let (b, t, d) = (3, 5, 2);
+        let mut rng = Lcg(0x77);
+        let a: Vec<f32> = (0..d).map(|_| 0.3 + 0.5 * rng.f()).collect();
+        let u: Vec<f32> = (0..b * t * d).map(|_| rng.f() - 0.5).collect();
+        let hb = scan_forward_batch(&a, &u, b, t, d);
+        for bi in 0..b {
+            let o = bi * t * d;
+            let single = scan_forward(&a, &u[o..o + t * d], t, d);
+            for i in 0..t * d {
+                assert!((hb[o + i] - single[i]).abs() < 1e-7, "batch {bi} mismatch");
+            }
+        }
+        // grad_a accumulates over the batch
+        let w = vec![1.0f32; b * t * d];
+        let (ga, _) = scan_backward_batch(&a, &u, &hb, &w, b, t, d);
+        assert_eq!(ga.len(), d);
     }
 }

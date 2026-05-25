@@ -19,7 +19,7 @@ use vocalize::ctc::ctc_loss;
 use vocalize::dataset;
 use vocalize::dsp::MelFrontend;
 use vocalize::model::VOCAB;
-use vocalize::scan::{scan_backward, scan_forward};
+use vocalize::scan::{scan_backward_batch, scan_forward_batch};
 
 /// Fused diagonal-SSM scan as a candle custom op: `(a [d], u [T,d]) → h [T,d]` with
 /// `h_t = a·h_{t-1} + (1−a)·u_t`. Collapses the whole per-timestep recurrence (and its
@@ -39,15 +39,18 @@ impl CustomOp2 for ScanOp {
         u_l: &Layout,
     ) -> Result<(CpuStorage, Shape)> {
         let d = a_l.shape().dims1()?;
-        let (t, d2) = u_l.shape().dims2()?;
-        if d != d2 {
-            candle_core::bail!("scan: a has {d} channels but u has {d2}");
-        }
+        // u is [T,d] (per-clip, b=1) or [B,T,d] (batched).
+        let dims = u_l.shape().dims();
+        let (b, t) = match dims.len() {
+            2 => (1usize, dims[0]),
+            3 => (dims[0], dims[1]),
+            n => candle_core::bail!("scan: u must be rank 2 or 3, got {n}"),
+        };
         let a = &a_s.as_slice::<f32>()?[a_l.start_offset()..a_l.start_offset() + d];
-        let u = &u_s.as_slice::<f32>()?[u_l.start_offset()..u_l.start_offset() + t * d];
+        let u = &u_s.as_slice::<f32>()?[u_l.start_offset()..u_l.start_offset() + b * t * d];
         Ok((
-            CpuStorage::F32(scan_forward(a, u, t, d)),
-            Shape::from((t, d)),
+            CpuStorage::F32(scan_forward_batch(a, u, b, t, d)),
+            u_l.shape().clone(),
         ))
     }
 
@@ -59,17 +62,22 @@ impl CustomOp2 for ScanOp {
         grad_h: &Tensor,
     ) -> Result<(Option<Tensor>, Option<Tensor>)> {
         let d = a.dims1()?;
-        let (t, _) = u.dims2()?;
-        // Flatten to one Vec each (not Vec<Vec>); reuse the forward output `res` as h.
+        let dims = u.dims();
+        let (b, t) = if dims.len() == 3 {
+            (dims[0], dims[1])
+        } else {
+            (1, dims[0])
+        };
+        // Flatten to one Vec each; reuse the forward output `res` as h.
         let a_v = a.to_vec1::<f32>()?;
         let u_v = u.flatten_all()?.to_vec1::<f32>()?;
         let h_v = res.flatten_all()?.to_vec1::<f32>()?;
         let g_v = grad_h.flatten_all()?.to_vec1::<f32>()?;
-        let (ga, gu) = scan_backward(&a_v, &u_v, &h_v, &g_v, t, d);
+        let (ga, gu) = scan_backward_batch(&a_v, &u_v, &h_v, &g_v, b, t, d);
         let dev = a.device();
         Ok((
             Some(Tensor::from_vec(ga, (d,), dev)?),
-            Some(Tensor::from_vec(gu, (t, d), dev)?),
+            Some(Tensor::from_vec(gu, u.shape().clone(), dev)?),
         ))
     }
 }
@@ -295,6 +303,37 @@ impl Block {
             .forward(&self.mlp1.forward(&self.ln2.forward(&x)?)?.gelu()?)?;
         x + m
     }
+
+    /// Batched: `x [B,T,d] → [B,T,d]`. The scan does one `[B,d]` op per timestep (all B
+    /// clips at once) instead of per-clip — amortizing op/kernel launches across the batch.
+    /// Causal, so right-padding never corrupts valid (earlier) frames.
+    fn forward_batch(&self, x: &Tensor) -> Result<Tensor> {
+        let (bsz, t, d) = x.dims3()?;
+        let u = self.ssm_in.forward(&self.ln1.forward(x)?)?; // [B,T,d]
+        let a = sigmoid(&self.decay)?; // [d]
+        let h_seq = if matches!(a.device(), Device::Cpu) {
+            // Fused batched scan: one custom-op node (tight Rust over B·T), no per-step
+            // autograd graph — keeps the batched matmul win without the slow candle scan.
+            a.contiguous()?.apply_op2(&u.contiguous()?, ScanOp)? // [B,T,d]
+        } else {
+            // Candle-native batched scan on CUDA (one [B,d] op per step, all clips at once).
+            let oma = a.affine(-1.0, 1.0)?;
+            let mut h = Tensor::zeros((bsz, d), x.dtype(), x.device())?;
+            let mut hs = Vec::with_capacity(t);
+            for ti in 0..t {
+                let u_t = u.narrow(1, ti, 1)?.squeeze(1)?;
+                h = (a.broadcast_mul(&h)? + oma.broadcast_mul(&u_t)?)?;
+                hs.push(h.clone());
+            }
+            Tensor::stack(&hs, 1)?
+        };
+        let gated = h_seq.mul(&sigmoid(&h_seq)?)?; // SiLU
+        let x = (x + self.ssm_out.forward(&gated)?)?;
+        let m = self
+            .mlp2
+            .forward(&self.mlp1.forward(&self.ln2.forward(&x)?)?.gelu()?)?;
+        x + m
+    }
 }
 
 /// logmel → in_proj → N blocks → CTC head.
@@ -324,6 +363,15 @@ impl Model {
         let mut h = self.in_proj.forward(x)?;
         for b in &self.blocks {
             h = b.forward(&h)?;
+        }
+        self.head.forward(&h)
+    }
+
+    /// Batched: `x [B,T,n_mels] → logits [B,T,vocab]`.
+    fn forward_batch(&self, x: &Tensor) -> Result<Tensor> {
+        let mut h = self.in_proj.forward(x)?;
+        for b in &self.blocks {
+            h = b.forward_batch(&h)?;
         }
         self.head.forward(&h)
     }
@@ -508,8 +556,16 @@ fn main() -> anyhow::Result<()> {
         };
         let n = train_set.len();
         let batch = batch.clamp(1, n);
-        println!("\ntraining: {epochs} epoch(s), batch {batch}/{n} clips, lr={lr}");
-        let mut rng = 0x2545_F491_4F6C_DD1Du64; // xorshift64* state
+        // Length-bucketed batches: sort by clip length so each batch pads little, then
+        // shuffle batch order each epoch.
+        let mut by_len: Vec<usize> = (0..n).collect();
+        by_len.sort_by_key(|&i| train_set[i].0.dim(0).unwrap_or(0));
+        let batches: Vec<Vec<usize>> = by_len.chunks(batch).map(|c| c.to_vec()).collect();
+        println!(
+            "\ntraining: {epochs} epoch(s), {} batches × ≤{batch} clips, lr={lr}",
+            batches.len()
+        );
+        let mut rng = 0x2545_F491_4F6C_DD1Du64; // xorshift64*
         let mut shuffle = |idx: &mut [usize]| {
             for i in (1..idx.len()).rev() {
                 rng ^= rng << 13;
@@ -523,24 +579,48 @@ fn main() -> anyhow::Result<()> {
         let mut steps_done = 0usize;
         let mut aug_rng = 0x9E37_79B9_7F4A_7C15u64;
         for epoch in 0..epochs {
-            let mut idx: Vec<usize> = (0..n).collect();
-            shuffle(&mut idx);
+            let mut bidx: Vec<usize> = (0..batches.len()).collect();
+            shuffle(&mut bidx);
             let (mut epoch_loss, mut nb) = (0f32, 0usize);
-            for chunk in idx.chunks(batch) {
-                // CTC is a CPU custom op → accumulate loss on CPU (no-op on a CPU run,
-                // a small logits copy on CUDA), so the same loop trains on either device.
-                let mut loss = Tensor::zeros((), candle_core::DType::F32, &Device::Cpu)?;
+            for &bi in &bidx {
+                let chunk = &batches[bi];
+                // Collate: (SpecAugment per clip,) right-pad to the batch's max length,
+                // stack → [B, Tmax, n_mels]. Causal scan ⇒ padding never affects valid frames.
+                let tmax = chunk
+                    .iter()
+                    .map(|&ci| train_set[ci].0.dim(0).unwrap_or(0))
+                    .max()
+                    .unwrap_or(0);
+                let mut padded = Vec::with_capacity(chunk.len());
+                let mut lens = Vec::with_capacity(chunk.len());
                 for &ci in chunk {
-                    let (x, tgt, _) = &train_set[ci];
-                    let xin = if specaug {
-                        spec_augment(x, &mut aug_rng)?
+                    let x0 = &train_set[ci].0;
+                    let x = if specaug {
+                        spec_augment(x0, &mut aug_rng)?
                     } else {
-                        x.clone()
+                        x0.clone()
                     };
-                    let logits = model.forward(&xin)?.to_device(&Device::Cpu)?;
+                    let tt = x.dim(0)?;
+                    lens.push(tt);
+                    padded.push(if tt < tmax {
+                        x.pad_with_zeros(0, 0, tmax - tt)?
+                    } else {
+                        x
+                    });
+                }
+                let xb = Tensor::stack(&padded, 0)?; // [B, Tmax, n_mels]
+                let logits = model.forward_batch(&xb)?; // [B, Tmax, V]
+                                                        // CTC per clip on its valid frames; CPU op ⇒ accumulate loss on CPU.
+                let mut loss = Tensor::zeros((), candle_core::DType::F32, &Device::Cpu)?;
+                for (bpos, &ci) in chunk.iter().enumerate() {
+                    let lg = logits
+                        .narrow(0, bpos, 1)?
+                        .squeeze(0)?
+                        .narrow(0, 0, lens[bpos])?
+                        .to_device(&Device::Cpu)?;
                     loss = (loss
-                        + logits.apply_op1(CtcOp {
-                            target: tgt.clone(),
+                        + lg.apply_op1(CtcOp {
+                            target: train_set[ci].1.clone(),
                         })?)?;
                 }
                 opt.backward_step(&loss)?;
