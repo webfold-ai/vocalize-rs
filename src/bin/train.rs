@@ -553,48 +553,136 @@ fn prove_forward_only(dev: &Device, args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Reservoir / echo-state test (forward-only #2): the diagonal SSM is a contractive
-/// leaky integrator → a natural reservoir (echo-state property by construction). Freeze
-/// the randomized blocks as a FIXED feature extractor (one forward pass, features cached),
-/// and learn only the `d→V` readout. CTC's gradient wrt the logits comes from its own
-/// forward-backward DP — NOT network backprop — so the readout update `gW = gradᵀ·feats`
-/// uses zero backward passes through the 1.35M-param net. This shrinks the learnable set
-/// from 1.35M → ~5.6k (V·d), sidestepping the variance wall that sank full-net ES.
+/// Per-frame logits from a linear readout `W[V,d], b[V]` over reservoir features `f [T][d]`.
+fn readout_logits(f: &[Vec<f32>], wq: &[f32], bq: &[f32], d: usize, v: usize) -> Vec<Vec<f32>> {
+    f.iter()
+        .map(|ft| {
+            (0..v)
+                .map(|vv| bq[vv] + (0..d).map(|dd| wq[vv * d + dd] * ft[dd]).sum::<f32>())
+                .collect()
+        })
+        .collect()
+}
+
+/// Train a linear CTC readout on FIXED reservoir features (forward-only #2): zero backprop
+/// through the net. `train`: (features `[T][d]`, labels); `eval`: (features, reference text).
+/// Minibatch Adam using CTC's analytical grad-wrt-logits; reports train loss + held-out CER.
+fn train_readout(
+    train: &[(Vec<Vec<f32>>, Vec<usize>)],
+    eval: &[(Vec<Vec<f32>>, String)],
+    d: usize,
+    v: usize,
+    epochs: usize,
+    lr: f32,
+    batch: usize,
+) -> anyhow::Result<()> {
+    let (mut wq, mut bq) = (vec![0f32; v * d], vec![0f32; v]);
+    let (mut mw, mut vw) = (vec![0f32; v * d], vec![0f32; v * d]);
+    let (mut mb, mut vb_) = (vec![0f32; v], vec![0f32; v]);
+    let (b1, b2, eps) = (0.9f32, 0.999f32, 1e-8f32);
+    let mut t = 0i32;
+    let mut seed = 0x1234_5678u64;
+    let eval_cer = |wq: &[f32], bq: &[f32]| -> f32 {
+        let mut s = 0f32;
+        for (f, text) in eval {
+            let rows = readout_logits(f, wq, bq, d, v);
+            let hyp: String = greedy_collapse(&rows)
+                .iter()
+                .filter_map(|&j| vocalize::decode::idx_to_char(j))
+                .collect();
+            s += cer(text, &hyp);
+        }
+        100.0 * s / eval.len().max(1) as f32
+    };
+    for ep in 0..epochs {
+        let mut idx: Vec<usize> = (0..train.len()).collect();
+        for i in (1..idx.len()).rev() {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            idx.swap(i, (seed as usize) % (i + 1));
+        }
+        let (mut ep_loss, mut nb) = (0f32, 0usize);
+        for chunk in idx.chunks(batch) {
+            let (mut gw, mut gb) = (vec![0f32; v * d], vec![0f32; v]);
+            let mut bloss = 0f32;
+            for &ci in chunk {
+                let (f, labels) = &train[ci];
+                let rows = readout_logits(f, &wq, &bq, d, v);
+                let out = ctc_loss(&rows, labels);
+                bloss += out.loss;
+                for (gl, ft) in out.grad_logits.iter().zip(f) {
+                    for vv in 0..v {
+                        gb[vv] += gl[vv];
+                        let gr = &mut gw[vv * d..vv * d + d];
+                        for dd in 0..d {
+                            gr[dd] += gl[vv] * ft[dd];
+                        }
+                    }
+                }
+            }
+            let inv = 1.0 / chunk.len() as f32;
+            t += 1;
+            let (bc1, bc2) = (1.0 - b1.powi(t), 1.0 - b2.powi(t));
+            for i in 0..v * d {
+                let g = gw[i] * inv;
+                mw[i] = b1 * mw[i] + (1.0 - b1) * g;
+                vw[i] = b2 * vw[i] + (1.0 - b2) * g * g;
+                wq[i] -= lr * (mw[i] / bc1) / ((vw[i] / bc2).sqrt() + eps);
+            }
+            for i in 0..v {
+                let g = gb[i] * inv;
+                mb[i] = b1 * mb[i] + (1.0 - b1) * g;
+                vb_[i] = b2 * vb_[i] + (1.0 - b2) * g * g;
+                bq[i] -= lr * (mb[i] / bc1) / ((vb_[i] / bc2).sqrt() + eps);
+            }
+            ep_loss += bloss * inv;
+            nb += 1;
+        }
+        if eval.is_empty() {
+            println!("  epoch {:>3}/{epochs}: train ctc_loss {:.4}", ep + 1, ep_loss / nb as f32);
+        } else {
+            println!(
+                "  epoch {:>3}/{epochs}: train ctc_loss {:.4}, held-out CER {:.1}%",
+                ep + 1,
+                ep_loss / nb as f32,
+                eval_cer(&wq, &bq)
+            );
+        }
+    }
+    for (f, text) in eval.iter().take(3) {
+        let hyp: String = greedy_collapse(&readout_logits(f, &wq, &bq, d, v))
+            .iter()
+            .filter_map(|&j| vocalize::decode::idx_to_char(j))
+            .collect();
+        println!("    ref: {text:?}\n    hyp: {hyp:?}");
+    }
+    Ok(())
+}
+
+/// Reservoir / echo-state test (forward-only #2): the diagonal SSM is a contractive leaky
+/// integrator → a natural reservoir (echo-state property by construction). Freeze the
+/// randomized blocks as a FIXED feature extractor (one forward pass, features cached) and
+/// learn only the `d→V` readout via CTC's own forward-backward gradient — NOT network
+/// backprop. Shrinks the learnable set 1.35M → ~5.6k, dodging the variance wall that sank
+/// full-net ES. With `--manifest`/`--eval` it runs on a real corpus and reports held-out
+/// CER (does a fixed random reservoir have the capacity for speech?); else a synthetic
+/// 3-clip overfit sanity check.
 fn reservoir(dev: &Device, args: &[String]) -> anyhow::Result<()> {
     use candle_core::DType;
-    let av = |k: &str| {
-        args.windows(2)
-            .find(|w| w[0] == k)
-            .and_then(|w| w[1].parse::<f64>().ok())
-    };
-    let steps = av("--steps").map(|x| x as usize).unwrap_or(3000);
-    let lr = av("--lr").unwrap_or(0.02) as f32;
+    let arg_val = |k: &str| args.windows(2).find(|w| w[0] == k).map(|w| w[1].clone());
+    let manifest = arg_val("--manifest");
+    let eval_manifest = arg_val("--eval");
+    let epochs: usize = arg_val("--epochs").and_then(|s| s.parse().ok()).unwrap_or(40);
+    let lr: f32 = arg_val("--lr").and_then(|s| s.parse().ok()).unwrap_or(0.02);
+    let batch: usize = arg_val("--batch").and_then(|s| s.parse().ok()).unwrap_or(16);
 
     let fe = MelFrontend::new_16k();
     let cfg = Config::small(fe.n_mels, true);
-    let (k, t) = (3usize, 60usize);
-    let mut s = 0xC0FFEE_1234u64;
-    let rnd = |s: &mut u64| {
-        *s ^= *s << 13;
-        *s ^= *s >> 7;
-        *s ^= *s << 17;
-        (*s >> 40) as f32 / (1u32 << 24) as f32
-    };
-    let mut clips: Vec<(Tensor, Vec<usize>)> = Vec::new();
-    for _ in 0..k {
-        let feats: Vec<f32> = (0..t * fe.n_mels).map(|_| rnd(&mut s) - 0.5).collect();
-        let x = Tensor::from_vec(feats, (t, fe.n_mels), dev)?;
-        let llen = 4 + (rnd(&mut s) * 4.0) as usize;
-        let labels: Vec<usize> = (0..llen).map(|_| 1 + (rnd(&mut s) * 27.0) as usize).collect();
-        clips.push((x, labels));
-    }
-    let targets: Vec<String> = clips
-        .iter()
-        .map(|(_, l)| l.iter().filter_map(|&i| vocalize::decode::idx_to_char(i)).collect())
-        .collect();
+    let (d, v) = (cfg.d, cfg.vocab);
 
-    // Build a RANDOM reservoir: the residual projections are zero-init (blocks = identity),
-    // so randomize ssm_out/mlp2 to give the frozen net real dynamics to read out from.
+    // Build a RANDOM reservoir: residual projections are zero-init (blocks = identity), so
+    // randomize ssm_out/mlp2 to give the frozen net real dynamics to read out from.
     let varmap = VarMap::new();
     let model = Model::new(&cfg, VarBuilder::from_varmap(&varmap, DType::F32, dev))?;
     let scale = 1.0 / (cfg.d as f64).sqrt();
@@ -602,101 +690,62 @@ fn reservoir(dev: &Device, args: &[String]) -> anyhow::Result<()> {
         let data = varmap.data().lock().unwrap();
         for (name, var) in data.iter() {
             if name.contains(".ssm_out.") || name.contains(".mlp2.") {
-                let r = Tensor::randn(0f32, 1.0, var.dims(), dev)?.affine(scale, 0.0)?;
-                var.set(&r)?;
+                var.set(&Tensor::randn(0f32, 1.0, var.dims(), dev)?.affine(scale, 0.0)?)?;
             }
         }
     }
+    let np: usize = varmap.all_vars().iter().map(|x| x.elem_count()).sum();
+    let feats = |x: &Tensor| -> anyhow::Result<Vec<Vec<f32>>> {
+        Ok(model.forward_features(x)?.to_vec2::<f32>()?)
+    };
 
-    // Cache reservoir features (frozen net, one forward pass per clip).
-    let d = cfg.d;
-    let v = cfg.vocab;
-    let feats: Vec<Vec<Vec<f32>>> = clips
-        .iter()
-        .map(|(x, _)| model.forward_features(x)?.to_vec2::<f32>())
-        .collect::<Result<_>>()?;
-
-    // Readout W [V,d], b [V]; trained with the EXACT CTC gradient (no net backprop). Adam.
-    let (mut wq, mut bq) = (vec![0f32; v * d], vec![0f32; v]);
-    let (mut mw, mut vw) = (vec![0f32; v * d], vec![0f32; v * d]);
-    let (mut mb, mut vb_) = (vec![0f32; v], vec![0f32; v]);
-    let (b1, b2, eps) = (0.9f32, 0.999f32, 1e-8f32);
-
-    println!("reservoir — frozen random config-S blocks ({:.2} M params), readout {} learnable", {
-        let np: usize = varmap.all_vars().iter().map(|x| x.elem_count()).sum::<usize>();
-        np as f64 / 1e6
-    }, v * d + v);
-
-    for step in 0..steps {
-        let (mut gw, mut gb) = (vec![0f32; v * d], vec![0f32; v]);
-        let mut total_loss = 0f32;
-        for (ci, (_, labels)) in clips.iter().enumerate() {
-            let f = &feats[ci]; // [T][d]
-            let tt = f.len();
-            // logits[t][v] = b[v] + Σ_d W[v,d]·f[t][d]
-            let mut rows = vec![vec![0f32; v]; tt];
-            for (tr, ft) in rows.iter_mut().zip(f) {
-                for vv in 0..v {
-                    let mut acc = bq[vv];
-                    let wrow = &wq[vv * d..vv * d + d];
-                    for dd in 0..d {
-                        acc += wrow[dd] * ft[dd];
-                    }
-                    tr[vv] = acc;
+    let (train, eval): (Vec<(Vec<Vec<f32>>, Vec<usize>)>, Vec<(Vec<Vec<f32>>, String)>) =
+        if let Some(m) = &manifest {
+            let mut exs = dataset::load_examples(m, &fe)?;
+            if exs.is_empty() {
+                anyhow::bail!("no usable examples in {m}");
+            }
+            let (mean, inv) = dataset::compute_cmvn(&exs, fe.n_mels);
+            dataset::apply_cmvn(&mut exs, &mean, &inv);
+            println!("reservoir(corpus): {} train clips, frozen reservoir {:.2} M params, readout {} learnable", exs.len(), np as f64 / 1e6, v * d + v);
+            let train = exs
+                .iter()
+                .map(|e| Ok((feats(&frames_to_tensor(&e.frames, dev)?)?, e.labels.clone())))
+                .collect::<anyhow::Result<_>>()?;
+            let eval = match &eval_manifest {
+                Some(em) => {
+                    let mut ev = dataset::load_examples(em, &fe)?;
+                    dataset::apply_cmvn(&mut ev, &mean, &inv);
+                    println!("  {} held-out eval clips", ev.len());
+                    ev.iter()
+                        .map(|e| Ok((feats(&frames_to_tensor(&e.frames, dev)?)?, e.text.clone())))
+                        .collect::<anyhow::Result<_>>()?
                 }
+                None => vec![],
+            };
+            (train, eval)
+        } else {
+            // Synthetic 3-clip overfit sanity check (no held-out set).
+            let mut s = 0xC0FFEE_1234u64;
+            let mut rnd = |s: &mut u64| {
+                *s ^= *s << 13;
+                *s ^= *s >> 7;
+                *s ^= *s << 17;
+                (*s >> 40) as f32 / (1u32 << 24) as f32
+            };
+            let mut train = Vec::new();
+            for _ in 0..3 {
+                let raw: Vec<f32> = (0..60 * fe.n_mels).map(|_| rnd(&mut s) - 0.5).collect();
+                let x = Tensor::from_vec(raw, (60, fe.n_mels), dev)?;
+                let llen = 4 + (rnd(&mut s) * 4.0) as usize;
+                let labels: Vec<usize> = (0..llen).map(|_| 1 + (rnd(&mut s) * 27.0) as usize).collect();
+                train.push((feats(&x)?, labels));
             }
-            let out = ctc_loss(&rows, labels);
-            total_loss += out.loss;
-            for (tr_g, ft) in out.grad_logits.iter().zip(f) {
-                for vv in 0..v {
-                    let g = tr_g[vv];
-                    gb[vv] += g;
-                    let gwrow = &mut gw[vv * d..vv * d + d];
-                    for dd in 0..d {
-                        gwrow[dd] += g * ft[dd];
-                    }
-                }
-            }
-        }
-        // Adam step on W,b
-        let bc1 = 1.0 - b1.powi(step as i32 + 1);
-        let bc2 = 1.0 - b2.powi(step as i32 + 1);
-        for i in 0..v * d {
-            mw[i] = b1 * mw[i] + (1.0 - b1) * gw[i];
-            vw[i] = b2 * vw[i] + (1.0 - b2) * gw[i] * gw[i];
-            wq[i] -= lr * (mw[i] / bc1) / ((vw[i] / bc2).sqrt() + eps);
-        }
-        for i in 0..v {
-            mb[i] = b1 * mb[i] + (1.0 - b1) * gb[i];
-            vb_[i] = b2 * vb_[i] + (1.0 - b2) * gb[i] * gb[i];
-            bq[i] -= lr * (mb[i] / bc1) / ((vb_[i] / bc2).sqrt() + eps);
-        }
-        if step % 500 == 0 || step == steps - 1 {
-            // CER
-            let mut cer_sum = 0f32;
-            for (ci, f) in feats.iter().enumerate() {
-                let rows: Vec<Vec<f32>> = f
-                    .iter()
-                    .map(|ft| {
-                        (0..v)
-                            .map(|vv| bq[vv] + (0..d).map(|dd| wq[vv * d + dd] * ft[dd]).sum::<f32>())
-                            .collect()
-                    })
-                    .collect();
-                let hyp: String = greedy_collapse(&rows)
-                    .iter()
-                    .filter_map(|&j| vocalize::decode::idx_to_char(j))
-                    .collect();
-                cer_sum += cer(&targets[ci], &hyp);
-            }
-            println!(
-                "  readout step {step:>4}: mean ctc_loss {:.4}, CER {:.0}%",
-                total_loss / k as f32,
-                100.0 * cer_sum / k as f32
-            );
-        }
-    }
-    Ok(())
+            println!("reservoir(synthetic): 3 overfit clips, frozen reservoir {:.2} M params, readout {} learnable", np as f64 / 1e6, v * d + v);
+            (train, vec![])
+        };
+
+    train_readout(&train, &eval, d, v, epochs, lr, batch)
 }
 
 /// Model size. Config-S: d=192, 6 layers, MLP 2×, ≈1.36 M params. The MLP was 4× (the
