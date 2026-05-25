@@ -585,7 +585,8 @@ fn main() -> anyhow::Result<()> {
     let lr: f64 = arg_val("--lr").and_then(|s| s.parse().ok()).unwrap_or(2e-3);
     let fused = arg_val("--scan").map(|s| s != "naive").unwrap_or(true);
     let specaug = !args.iter().any(|a| a == "--no-specaug"); // SpecAugment on by default
-                                                             // Corpus-training knobs (used with --manifest).
+    let profile = args.iter().any(|a| a == "--profile"); // per-phase ms/step breakdown
+                                                          // Corpus-training knobs (used with --manifest).
     let epochs: usize = arg_val("--epochs")
         .and_then(|s| s.parse().ok())
         .unwrap_or(1);
@@ -738,12 +739,17 @@ fn main() -> anyhow::Result<()> {
         let t0 = std::time::Instant::now();
         let mut steps_done = 0usize;
         let mut aug_rng = 0x9E37_79B9_7F4A_7C15u64;
+        // --profile phase accumulators (ms): collate, forward, ctc, backward, opt-step.
+        let (mut ms_col, mut ms_fwd, mut ms_ctc) = (0f64, 0f64, 0f64);
+        let (mut ms_bwd, mut ms_opt) = (0f64, 0f64);
+        let now = std::time::Instant::now;
         for epoch in 0..epochs {
             let mut bidx: Vec<usize> = (0..batches.len()).collect();
             shuffle(&mut bidx);
             let (mut epoch_loss, mut nb) = (0f32, 0usize);
             for &bi in &bidx {
                 let chunk = &batches[bi];
+                let p = now();
                 // Collate: (SpecAugment per clip,) right-pad to the batch's max length,
                 // stack → [B, Tmax, n_mels]. Causal scan ⇒ padding never affects valid frames.
                 let tmax = chunk
@@ -769,8 +775,17 @@ fn main() -> anyhow::Result<()> {
                     });
                 }
                 let xb = Tensor::stack(&padded, 0)?; // [B, Tmax, n_mels]
+                if profile {
+                    ms_col += p.elapsed().as_secs_f64() * 1e3;
+                }
+                let p = now();
                 let logits = model.forward_batch(&xb)?; // [B, Tmax, V]
-                                                        // CTC per clip on its valid frames; CPU op ⇒ accumulate loss on CPU.
+                if profile {
+                    logits.device().synchronize()?; // candle is eager on CPU; flush CUDA
+                    ms_fwd += p.elapsed().as_secs_f64() * 1e3;
+                }
+                let p = now();
+                // CTC per clip on its valid frames; CPU op ⇒ accumulate loss on CPU.
                 let mut loss = Tensor::zeros((), candle_core::DType::F32, &Device::Cpu)?;
                 for (bpos, &ci) in chunk.iter().enumerate() {
                     let lg = logits
@@ -783,16 +798,28 @@ fn main() -> anyhow::Result<()> {
                             target: train_set[ci].1.clone(),
                         })?)?;
                 }
+                if profile {
+                    ms_ctc += p.elapsed().as_secs_f64() * 1e3;
+                }
                 // LR: linear warmup then cosine decay.
                 let g = steps_done as f64;
                 let lr_t = if g < warmup as f64 {
                     lr * (g + 1.0) / warmup as f64
                 } else {
-                    let p = (g - warmup as f64) / (total_steps - warmup).max(1) as f64;
-                    lr * 0.5 * (1.0 + (std::f64::consts::PI * p).cos())
+                    let pf = (g - warmup as f64) / (total_steps - warmup).max(1) as f64;
+                    lr * 0.5 * (1.0 + (std::f64::consts::PI * pf).cos())
                 };
                 opt.set_learning_rate(lr_t);
-                opt.backward_step(&loss)?;
+                if profile {
+                    let p = now();
+                    let grads = loss.backward()?;
+                    ms_bwd += p.elapsed().as_secs_f64() * 1e3;
+                    let p = now();
+                    opt.step(&grads)?;
+                    ms_opt += p.elapsed().as_secs_f64() * 1e3;
+                } else {
+                    opt.backward_step(&loss)?;
+                }
                 epoch_loss += loss.to_scalar::<f32>()? / chunk.len() as f32;
                 nb += 1;
                 steps_done += 1;
@@ -815,6 +842,22 @@ fn main() -> anyhow::Result<()> {
             "  ({:.0} ms/step over {steps_done} steps)",
             t0.elapsed().as_secs_f64() * 1e3 / steps_done.max(1) as f64
         );
+        if profile {
+            let n = steps_done.max(1) as f64;
+            let tot = ms_col + ms_fwd + ms_ctc + ms_bwd + ms_opt;
+            println!(
+                "  profile ms/step: collate {:.1} | forward {:.1} | ctc {:.1} | backward {:.1} | opt {:.1}  (sum {:.1})",
+                ms_col / n, ms_fwd / n, ms_ctc / n, ms_bwd / n, ms_opt / n, tot / n
+            );
+            println!(
+                "    share: collate {:.0}% | forward {:.0}% | ctc {:.0}% | backward {:.0}% | opt {:.0}%",
+                100.0 * ms_col / tot,
+                100.0 * ms_fwd / tot,
+                100.0 * ms_ctc / tot,
+                100.0 * ms_bwd / tot,
+                100.0 * ms_opt / tot
+            );
+        }
         if let Some(p) = &save_path {
             println!("✅ checkpoint saved → {p} (run it: `vocalize --model {p} <audio>`)");
         }
