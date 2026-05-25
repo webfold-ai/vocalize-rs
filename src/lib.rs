@@ -19,6 +19,7 @@ pub mod dsp;
 pub mod engine;
 pub mod mic;
 pub mod model;
+pub mod rotor;
 pub mod scan;
 pub mod streaming;
 pub mod whisper;
