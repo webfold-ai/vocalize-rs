@@ -25,7 +25,13 @@ ${TRAIN} --logit-match    2>/dev/null | grep -E "Δlogit|train ≡"
 ${TRAIN} --check-chunked  2>/dev/null | grep -E "chunked scan"
 
 echo; echo "── scan kernels (isolated fwd+bwd) ──"
-${TRAIN} --bench-scan 2>/dev/null | grep -E "naive|fused|chunked"
+if [ "${CUDA:-0}" = "1" ]; then
+  # The fused scan is a CPU-only custom op; on GPU the scan is the chunked form
+  # (correctness gated by --check-chunked above, throughput by the profile below).
+  echo "  (skipped on CUDA — GPU uses the chunked scan; see --check-chunked + profile)"
+else
+  ${TRAIN} --bench-scan 2>/dev/null | grep -E "naive|fused|chunked"
+fi
 
 echo; echo "── training per-stage profile (3 epochs, d=${DIM} L=${LAYERS} mlp×${MLP} B=${BATCH}) ──"
 ${TRAIN} --manifest "${MANIFEST}" --dim "${DIM}" --layers "${LAYERS}" --mlp-mult "${MLP}" \
