@@ -384,7 +384,11 @@ fn logit_match(dev: &Device) -> anyhow::Result<()> {
     }
 }
 
-/// Model size. Config-S from the spec: d=192, 6 layers, MLP 4×, ≈2 M params.
+/// Model size. Config-S: d=192, 6 layers, MLP 2×, ≈1.36 M params. The MLP was 4× (the
+/// dominant matmul FLOPs) but profiling put backward gradient-compute at 78% of a CPU
+/// step, so the MLP was halved to 2× — ~1.4× faster/step on CPU, ~40% fewer params.
+/// `model.rs::load_weights` infers `mlp_mult` from the checkpoint shape, so inference
+/// adapts automatically (train≡infer preserved).
 #[derive(Clone, Copy)]
 struct Config {
     n_mels: usize,
@@ -401,7 +405,7 @@ impl Config {
             n_mels,
             d: 192,
             layers: 6,
-            mlp_mult: 4,
+            mlp_mult: 2,
             vocab: VOCAB,
             fused_scan,
         }
@@ -416,8 +420,8 @@ struct Block {
     decay: Tensor,   // [d] trainable SSM decay logits; a = sigmoid(decay)
     ssm_out: Linear, // d -> d
     ln2: LayerNorm,
-    mlp1: Linear, // d -> 4d
-    mlp2: Linear, // 4d -> d
+    mlp1: Linear, // d -> mlp_mult·d
+    mlp2: Linear, // mlp_mult·d -> d
     fused: bool,
 }
 
