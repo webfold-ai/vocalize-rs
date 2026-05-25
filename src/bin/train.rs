@@ -1012,7 +1012,18 @@ fn main() -> anyhow::Result<()> {
 
     // n_mels comes from the real frontend so train ≡ inference features.
     let fe = MelFrontend::new_16k();
-    let cfg = Config::small(fe.n_mels, fused);
+    let mut cfg = Config::small(fe.n_mels, fused);
+    // Size overrides for a properly-sized model (defaults = config-S). model.rs infers the
+    // shape from the checkpoint, so inference adapts with no change.
+    if let Some(v) = arg_val("--dim").and_then(|s| s.parse().ok()) {
+        cfg.d = v;
+    }
+    if let Some(v) = arg_val("--layers").and_then(|s| s.parse().ok()) {
+        cfg.layers = v;
+    }
+    if let Some(v) = arg_val("--mlp-mult").and_then(|s| s.parse().ok()) {
+        cfg.mlp_mult = v;
+    }
     println!("device: {dev:?}");
     println!(
         "scan:   {}",
