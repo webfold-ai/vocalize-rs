@@ -245,28 +245,31 @@ fn chunked_cumsum(x: &Tensor, l: usize) -> Result<Tensor> {
     }
 }
 
-/// **Parallel rotor recurrence** `ψ_t = R(θ_t)ψ_{t-1} + b_t` — the input-selective unitary
-/// mixer, in pure candle ops (device-agnostic → runs on CUDA like `chunked_scan`, and is
-/// autograd-tracked, so no hand-written backward). SO(2) rotations commute, so the closed
-/// form is `ψ_t = R(Φ_t)·Σ_{j≤t} R(−Φ_j) b_j` with `Φ = cumsum(θ)` (proved equal to the
-/// sequential form by `rotor::tests::parallel_form_equals_sequential`). `θ`: `[..,d/2]`,
-/// `b`: `[..,d]` → `ψ`: `[..,d]`; planes pair channels `(2k, 2k+1)`.
-fn parallel_rotor(theta: &Tensor, b: &Tensor) -> Result<Tensor> {
-    let r2 = b.dims().len() == 2; // accept per-clip [T,·]; work batched [B,T,·]
+/// **Parallel damped-rotor recurrence** `ψ_t = ρ⊙R(θ_t)ψ_{t-1} + (1−ρ)⊙u_t` — input-selective
+/// rotation plus per-plane decay (recency + bounded state; the pure unitary ρ=1 form diverged).
+/// Factor the rotation out: `ψ_t = R(Φ_t)·S_t`, `S_t = ρS_{t-1} + (1−ρ)R(−Φ_t)u_t`, `Φ=cumsum θ`
+/// — so `S` is a plain diagonal decay-scan on the de-rotated input, and the whole thing is
+/// cumsum + the proven `chunked_scan` + pointwise rotations (pure candle ops, CUDA-ready,
+/// autograd-tracked, no hand-written backward). Equivalence proved in `rotor::tests`. `θ`,`ρ`:
+/// `[..,d/2]` (ρ per plane); `u`: `[..,d]` → `ψ`: `[..,d]`; planes pair channels `(2k, 2k+1)`.
+fn parallel_rotor(theta: &Tensor, u: &Tensor, rho: &Tensor) -> Result<Tensor> {
+    let r2 = u.dims().len() == 2; // accept per-clip [T,·]; work batched [B,T,·]
     let theta = if r2 { theta.unsqueeze(0)? } else { theta.clone() };
-    let b = if r2 { b.unsqueeze(0)? } else { b.clone() };
-    let (bs, t, d) = b.dims3()?;
+    let u = if r2 { u.unsqueeze(0)? } else { u.clone() };
+    let (bs, t, d) = u.dims3()?;
     let p = d / 2;
-    let l = 64; // cumsum chunk size (bounds memory; see chunked_cumsum)
+    let l = 64; // chunk size (bounds memory; see chunked_cumsum / chunked_scan)
     let phi = chunked_cumsum(&theta, l)?; // Φ_t = cumsum_t θ      [B,T,p]
     let (cos, sin) = (phi.cos()?, phi.sin()?);
-    let b3 = b.reshape((bs, t, p, 2))?; // split planes → bx,by [B,T,p]
-    let bx = b3.narrow(3, 0, 1)?.squeeze(3)?;
-    let by = b3.narrow(3, 1, 1)?.squeeze(3)?;
-    // c_j = R(−Φ_j) b_j : cx = cosΦ·bx + sinΦ·by ; cy = −sinΦ·bx + cosΦ·by
-    let cx = ((&cos * &bx)? + (&sin * &by)?)?;
-    let cy = ((&cos * &by)? - (&sin * &bx)?)?;
-    let (sx, sy) = (chunked_cumsum(&cx, l)?, chunked_cumsum(&cy, l)?); // S_t = cumsum_t c
+    let u3 = u.reshape((bs, t, p, 2))?; // split planes → ux,uy [B,T,p]
+    let ux = u3.narrow(3, 0, 1)?.squeeze(3)?;
+    let uy = u3.narrow(3, 1, 1)?.squeeze(3)?;
+    // w_t = R(−Φ_t) u_t : wx = cosΦ·ux + sinΦ·uy ; wy = −sinΦ·ux + cosΦ·uy
+    let wx = ((&cos * &ux)? + (&sin * &uy)?)?;
+    let wy = ((&cos * &uy)? - (&sin * &ux)?)?;
+    // S_t = ρS_{t-1} + (1−ρ)w_t — the diagonal decay-scan (chunked, GPU-proven)
+    let sx = chunked_scan(rho, &wx, l)?;
+    let sy = chunked_scan(rho, &wy, l)?;
     // ψ_t = R(Φ_t)·S_t : px = cosΦ·sx − sinΦ·sy ; py = sinΦ·sx + cosΦ·sy
     let px = ((&cos * &sx)? - (&sin * &sy)?)?;
     let py = ((&sin * &sx)? + (&cos * &sy)?)?;
@@ -952,10 +955,12 @@ impl Block {
         } else {
             None
         };
+        // decay is per-plane (d/2) for the rotor, per-channel (d) for the diagonal SSM.
+        let decay_dim = if cfg.rotor { d / 2 } else { d };
         Ok(Self {
             ln1: candle_nn::layer_norm(d, 1e-5, vb.pp("ln1"))?,
             ssm_in: candle_nn::linear(d, d, vb.pp("ssm_in"))?,
-            decay: vb.get_with_hints(d, "decay", candle_nn::Init::Const(0.0))?,
+            decay: vb.get_with_hints(decay_dim, "decay", candle_nn::Init::Const(0.0))?,
             theta_gen,
             ssm_out: zero_linear(d, d, vb.pp("ssm_out"))?, // residual branch → identity at init
             ln2: candle_nn::layer_norm(d, 1e-5, vb.pp("ln2"))?,
@@ -1052,10 +1057,11 @@ impl Backend for CandleBackend<'_> {
     fn scan(&mut self, blk: usize, u: &Tensor) -> anyhow::Result<Tensor> {
         let block = &self.m.blocks[blk];
         if block.rotor {
-            // Rotor mixer: θ_t = theta_gen(u_t), additive term b_t = u_t. Parallel closed
-            // form runs on CPU/CUDA alike and is autograd-tracked (no custom backward).
+            // Damped rotor: θ_t = theta_gen(u_t), ρ = σ(decay) per plane, input term u_t.
+            // Parallel closed form runs on CPU/CUDA alike, autograd-tracked (no custom backward).
             let theta = block.theta_gen.as_ref().unwrap().forward(u)?; // [..,d/2]
-            return Ok(parallel_rotor(&theta, u)?);
+            let rho = sigmoid(&block.decay)?; // [d/2]
+            return Ok(parallel_rotor(&theta, u, &rho)?);
         }
         let a = sigmoid(&block.decay)?;
         let cpu = matches!(u.device(), Device::Cpu);
@@ -1578,24 +1584,26 @@ mod tests {
     #[test]
     fn parallel_rotor_matches_f32_sequential() {
         let dev = Device::Cpu;
-        let (t, d) = (150usize, 6usize); // T>2·L exercises chunked_cumsum's cross-chunk prefix
+        let (t, d) = (150usize, 6usize); // T>2·L exercises chunked_scan/cumsum cross-chunk carry
         let p = d / 2;
-        // Deterministic pseudo-random theta/b.
+        // Deterministic pseudo-random theta/u/rho (ρ ∈ (0.3,0.9)).
         let theta_v: Vec<f32> = (0..t * p).map(|i| ((i * 13 % 97) as f32 / 97.0 - 0.5) * 1.4).collect();
-        let b_v: Vec<f32> = (0..t * d).map(|i| ((i * 31 % 89) as f32 / 89.0 - 0.5) * 2.0).collect();
-        let seq = vocalize::rotor::rotor_forward(&theta_v, &b_v, t, d);
+        let u_v: Vec<f32> = (0..t * d).map(|i| ((i * 31 % 89) as f32 / 89.0 - 0.5) * 2.0).collect();
+        let rho_v: Vec<f32> = (0..p).map(|k| 0.3 + 0.6 * (k as f32 / p as f32)).collect();
+        let seq = vocalize::rotor::rotor_forward(&theta_v, &u_v, &rho_v, t, d);
 
         // rank-2 [T,·]
         let theta = Tensor::from_vec(theta_v.clone(), (t, p), &dev).unwrap();
-        let b = Tensor::from_vec(b_v.clone(), (t, d), &dev).unwrap();
-        let par: Vec<f32> = parallel_rotor(&theta, &b).unwrap().flatten_all().unwrap().to_vec1().unwrap();
+        let u = Tensor::from_vec(u_v.clone(), (t, d), &dev).unwrap();
+        let rho = Tensor::from_vec(rho_v.clone(), (p,), &dev).unwrap();
+        let par: Vec<f32> = parallel_rotor(&theta, &u, &rho).unwrap().flatten_all().unwrap().to_vec1().unwrap();
         let e2 = seq.iter().zip(&par).map(|(a, r)| (a - r).abs()).fold(0f32, f32::max);
         assert!(e2 < 1e-4, "rank-2 parallel_rotor ≠ sequential: {e2}");
 
         // rank-3 [B,T,·] with B=2 (second clip = same data, must reproduce per row)
         let theta3 = theta.unsqueeze(0).unwrap().broadcast_as((2, t, p)).unwrap().contiguous().unwrap();
-        let b3 = b.unsqueeze(0).unwrap().broadcast_as((2, t, d)).unwrap().contiguous().unwrap();
-        let par3 = parallel_rotor(&theta3, &b3).unwrap();
+        let u3 = u.unsqueeze(0).unwrap().broadcast_as((2, t, d)).unwrap().contiguous().unwrap();
+        let par3 = parallel_rotor(&theta3, &u3, &rho).unwrap();
         let row0: Vec<f32> = par3.narrow(0, 0, 1).unwrap().flatten_all().unwrap().to_vec1().unwrap();
         let e3 = seq.iter().zip(&row0).map(|(a, r)| (a - r).abs()).fold(0f32, f32::max);
         assert!(e3 < 1e-4, "rank-3 parallel_rotor ≠ sequential: {e3}");

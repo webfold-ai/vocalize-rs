@@ -162,15 +162,16 @@ impl Scan {
 /// at the temporal-mixer seam; see [`crate::rotor`]. `theta_gen` maps `d → d/2` (one angle
 /// per SO(2) plane). The carried state `h` (d-dim) is `ψ_{t-1}`, threaded like the SSM's.
 struct Rotor {
-    theta_gen: Affine, // d -> d/2
+    theta_gen: Affine, // d -> d/2 (angle generator)
+    rho: Vec<f32>,     // d/2 per-plane damping a=σ(decay); recency + bounded state
 }
 impl Rotor {
     fn apply(&self, u: &[Vec<f32>], h: &mut [f32]) -> Vec<Vec<f32>> {
         let d = h.len();
         let t = u.len();
         let theta: Vec<f32> = self.theta_gen.apply(u).into_iter().flatten().collect();
-        let b: Vec<f32> = u.iter().flatten().copied().collect();
-        let psi = rotor_forward_init(&theta, &b, t, d, h);
+        let uflat: Vec<f32> = u.iter().flatten().copied().collect();
+        let psi = rotor_forward_init(&theta, &uflat, &self.rho, t, d, h);
         psi.chunks_exact(d).map(|r| r.to_vec()).collect()
     }
 }
@@ -416,6 +417,7 @@ impl AcousticModel {
             let p = format!("block{i}");
             let mixer = if rotor {
                 // theta_gen.weight is [d/2, d]; bias is implicit zero (linear_no_bias).
+                // decay is per-plane [d/2]; ρ = σ(decay) (damped rotor, recency + bounded state).
                 let (ws, w) = get(&format!("{p}.theta_gen.weight"))?;
                 let theta_gen = Affine {
                     out_dim: ws[0],
@@ -423,7 +425,9 @@ impl AcousticModel {
                     w,
                     b: vec![0.0; ws[0]],
                 };
-                Mixer::Rotor(Rotor { theta_gen })
+                let (_, decay) = get(&format!("{p}.decay"))?;
+                let rho: Vec<f32> = decay.iter().map(|&v| sigmoid(v)).collect();
+                Mixer::Rotor(Rotor { theta_gen, rho })
             } else {
                 let (_, decay) = get(&format!("{p}.decay"))?;
                 Mixer::Diag(Scan { decay })
