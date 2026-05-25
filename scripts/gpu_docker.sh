@@ -19,6 +19,7 @@ RUSTUP_DIR="${RUSTUP_DIR:-$HOME/.rustup}"
 exec docker run --rm --runtime=nvidia \
   -e NVIDIA_VISIBLE_DEVICES=all \
   -e NVIDIA_DRIVER_CAPABILITIES=compute,utility \
+  -e VOCALIZE_FEAT_CACHE_DIR=/work/.feat_cache \
   -e CARGO_HOME=/root/.cargo -e RUSTUP_HOME=/root/.rustup \
   -e PATH=/root/.cargo/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
   -v "$ROOT":/work -w /work \

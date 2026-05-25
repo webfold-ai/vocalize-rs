@@ -121,7 +121,14 @@ fn feat_cache_path(manifest: &str, fe: &MelFrontend) -> std::path::PathBuf {
     std::fs::read(manifest).unwrap_or_default().hash(&mut h);
     fe.n_mels.hash(&mut h);
     FEAT_CACHE_VERSION.hash(&mut h);
-    std::env::temp_dir().join(format!("vocalize_feat_{:016x}.bin", h.finish()))
+    // Cache dir is overridable via VOCALIZE_FEAT_CACHE_DIR. The default (/tmp) is wiped in
+    // an ephemeral `--rm` Docker container, so the GPU box sets this to a path under the
+    // mounted /work to persist the cache across runs (see scripts/gpu_docker.sh).
+    let dir = std::env::var_os("VOCALIZE_FEAT_CACHE_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let _ = std::fs::create_dir_all(&dir);
+    dir.join(format!("vocalize_feat_{:016x}.bin", h.finish()))
 }
 
 fn rd_u32(r: &mut dyn Read) -> std::io::Result<u32> {

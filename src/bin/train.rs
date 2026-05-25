@@ -197,6 +197,48 @@ fn fused_scan(a: &Tensor, u: &Tensor) -> Result<Tensor> {
     a.contiguous()?.apply_op2(&u.contiguous()?, ScanOp)
 }
 
+/// Memory-frugal cumulative sum over the time axis (dim 1) of a `[B,T,P]` tensor, in chunks
+/// of `L`. candle's `cumsum` materializes a full `[T,T]` triangular matrix and matmuls by it —
+/// for T≈1400 that OOMs an 8GB GPU (it's how the first rotor run died). Blocked scan instead:
+/// an `[L,L]` within-chunk inclusive cumsum (one matmul) plus the exclusive prefix of the
+/// per-chunk totals (an `[nc,nc]` matmul), `nc = ⌈T/L⌉`. Both matrices are tiny; the result is
+/// the exact cumsum, autograd-tracked and device-agnostic (same trick as `chunked_scan`).
+fn chunked_cumsum(x: &Tensor, l: usize) -> Result<Tensor> {
+    let (b, t, p) = x.dims3()?;
+    let (dev, dt) = (x.device(), x.dtype());
+    let nc = t.div_ceil(l);
+    let tp = nc * l;
+    let xp = if tp > t { x.pad_with_zeros(1, 0, tp - t)? } else { x.clone() };
+    let xc = xp.reshape((b, nc, l, p))?; // [B,nc,L,P]
+    // within-chunk inclusive cumsum: tri_incl[i,j]=1 for i≥j → (tri_incl @ x)[i] = Σ_{j≤i} x[j]
+    let mut incl = vec![0f32; l * l];
+    for i in 0..l {
+        for j in 0..=i {
+            incl[i * l + j] = 1.0;
+        }
+    }
+    let tri_incl = Tensor::from_vec(incl, (1, 1, l, l), dev)?.to_dtype(dt)?;
+    let within = tri_incl.broadcast_matmul(&xc)?; // [B,nc,L,P]
+    let totals = within.narrow(2, l - 1, 1)?.squeeze(2)?; // per-chunk sum (last row) [B,nc,P]
+    // exclusive prefix of chunk totals: tri_excl[c,c']=1 for c'<c
+    let mut excl = vec![0f32; nc * nc];
+    for c in 0..nc {
+        for cp in 0..c {
+            excl[c * nc + cp] = 1.0;
+        }
+    }
+    let tri_excl = Tensor::from_vec(excl, (1, nc, nc), dev)?.to_dtype(dt)?;
+    let offsets = tri_excl.broadcast_matmul(&totals)?; // [B,nc,P]
+    let out = within
+        .broadcast_add(&offsets.unsqueeze(2)?)? // add chunk offset across L
+        .reshape((b, tp, p))?;
+    if tp > t {
+        Ok(out.narrow(1, 0, t)?)
+    } else {
+        Ok(out)
+    }
+}
+
 /// **Parallel rotor recurrence** `ψ_t = R(θ_t)ψ_{t-1} + b_t` — the input-selective unitary
 /// mixer, in pure candle ops (device-agnostic → runs on CUDA like `chunked_scan`, and is
 /// autograd-tracked, so no hand-written backward). SO(2) rotations commute, so the closed
@@ -209,7 +251,8 @@ fn parallel_rotor(theta: &Tensor, b: &Tensor) -> Result<Tensor> {
     let b = if r2 { b.unsqueeze(0)? } else { b.clone() };
     let (bs, t, d) = b.dims3()?;
     let p = d / 2;
-    let phi = theta.cumsum(1)?; // Φ_t = cumsum_t θ      [B,T,p]
+    let l = 64; // cumsum chunk size (bounds memory; see chunked_cumsum)
+    let phi = chunked_cumsum(&theta, l)?; // Φ_t = cumsum_t θ      [B,T,p]
     let (cos, sin) = (phi.cos()?, phi.sin()?);
     let b3 = b.reshape((bs, t, p, 2))?; // split planes → bx,by [B,T,p]
     let bx = b3.narrow(3, 0, 1)?.squeeze(3)?;
@@ -217,7 +260,7 @@ fn parallel_rotor(theta: &Tensor, b: &Tensor) -> Result<Tensor> {
     // c_j = R(−Φ_j) b_j : cx = cosΦ·bx + sinΦ·by ; cy = −sinΦ·bx + cosΦ·by
     let cx = ((&cos * &bx)? + (&sin * &by)?)?;
     let cy = ((&cos * &by)? - (&sin * &bx)?)?;
-    let (sx, sy) = (cx.cumsum(1)?, cy.cumsum(1)?); // S_t = cumsum_t c
+    let (sx, sy) = (chunked_cumsum(&cx, l)?, chunked_cumsum(&cy, l)?); // S_t = cumsum_t c
     // ψ_t = R(Φ_t)·S_t : px = cosΦ·sx − sinΦ·sy ; py = sinΦ·sx + cosΦ·sy
     let px = ((&cos * &sx)? - (&sin * &sy)?)?;
     let py = ((&sin * &sx)? + (&cos * &sy)?)?;
@@ -1529,7 +1572,7 @@ mod tests {
     #[test]
     fn parallel_rotor_matches_f32_sequential() {
         let dev = Device::Cpu;
-        let (t, d) = (40usize, 6usize);
+        let (t, d) = (150usize, 6usize); // T>2·L exercises chunked_cumsum's cross-chunk prefix
         let p = d / 2;
         // Deterministic pseudo-random theta/b.
         let theta_v: Vec<f32> = (0..t * p).map(|i| ((i * 13 % 97) as f32 / 97.0 - 0.5) * 1.4).collect();
