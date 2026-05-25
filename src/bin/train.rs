@@ -20,7 +20,7 @@ use vocalize::arch::{self, Backend, Lin, Norm};
 use vocalize::ctc::ctc_loss;
 use vocalize::dataset;
 use vocalize::dsp::MelFrontend;
-use vocalize::model::VOCAB;
+use vocalize::model::{AcousticModel, VOCAB};
 use vocalize::scan::{scan_backward_batch, scan_forward_batch};
 
 /// Fused diagonal-SSM scan as a candle custom op: `(a [d], u [T,d]) → h [T,d]` with
@@ -1246,19 +1246,25 @@ fn main() -> anyhow::Result<()> {
                 nb += 1;
                 steps_done += 1;
             }
+            // Checkpoint, then eval on the pure-Rust inference path (CPU, no autograd, no
+            // CUDA pool) loaded from it — decouples eval from GPU training memory.
+            let ckpt = save_path.clone().unwrap_or_else(|| {
+                std::env::temp_dir()
+                    .join("vocalize_train_eval.safetensors")
+                    .to_string_lossy()
+                    .into_owned()
+            });
+            varmap.save(&ckpt)?;
             let cer_note = if eval_set.is_empty() {
                 String::new()
             } else {
-                format!(", eval CER {:.3}", mean_cer(&model, &eval_set)?)
+                format!(", eval CER {:.3}", eval_cer_f32(&ckpt, &eval_set)?)
             };
             println!(
                 "  epoch {:>3}/{epochs}  mean train loss {:.4}{cer_note}",
                 epoch + 1,
                 epoch_loss / nb.max(1) as f32
             );
-            if let Some(p) = &save_path {
-                varmap.save(p)?;
-            }
         }
         println!(
             "  ({:.0} ms/step over {steps_done} steps)",
@@ -1343,10 +1349,16 @@ fn main() -> anyhow::Result<()> {
 }
 
 /// Character error rate (Levenshtein / reference length) of greedy-decoded eval clips.
-fn mean_cer(model: &Model, set: &[(Tensor, Vec<usize>, String)]) -> anyhow::Result<f32> {
+/// Held-out CER via the pure-Rust inference path (`model::AcousticModel`, loaded from the
+/// epoch checkpoint). Runs on CPU with no autograd graph and no CUDA allocator pool, so it
+/// can't contend with / OOM the GPU training step — and it's the *same* path inference uses
+/// (verified equal to the candle trainer by `--logit-match`), so the metric is unchanged.
+fn eval_cer_f32(ckpt: &str, set: &[(Tensor, Vec<usize>, String)]) -> anyhow::Result<f32> {
+    let m = AcousticModel::load_weights(ckpt)?;
     let (mut tot, mut n) = (0f32, 0usize);
     for (x, _, text) in set {
-        let hyp: String = greedy_collapse(&model.forward(x)?.to_vec2::<f32>()?)
+        let frames = x.to_vec2::<f32>()?;
+        let hyp: String = greedy_collapse(&m.forward(&frames))
             .iter()
             .filter_map(|&i| vocalize::decode::idx_to_char(i))
             .collect();
