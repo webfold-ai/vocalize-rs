@@ -1,14 +1,15 @@
-//! Pure-Rust trainer (candle) for the streaming SSM acoustic model.
+//! Pure-Rust trainer (candle) for the streaming SSM acoustic model (config-S, §4).
 //!
-//! Scales the spec's **config-S** stack (logmel → in_proj → N×[diagonal-SSM block +
-//! MLP] → CTC head, docs/streaming-ssm-spec.md §4) and proves the whole training
-//! path closes end-to-end in pure Rust on CPU: candle autograd through the multi-block
-//! model + our `vocalize::ctc` loss as a custom op + AdamW, overfitting a small
-//! synthetic batch. If CTC loss collapses and the model decodes each target, the deep
-//! architecture trains — the remaining gate to a real model is *data* (§6), not the
-//! loop. GPU is a device change (`--features cuda`).
+//!   cargo run --release --bin train                                  # synthetic smoke
+//!   cargo run --release --bin train -- --manifest train.tsv \         # real corpus
+//!       --eval dev.tsv --epochs 12 --batch 8 --save model.safetensors
+//!   cargo run --release --features cuda --bin train -- …              # on the 3060
 //!
-//!   cargo run --release --bin train
+//! Features: global CMVN (input normalization) + SpecAugment (both on by default;
+//! `--no-cmvn` / `--no-specaug` to disable). Device is auto-selected
+//! (`Device::cuda_if_available`); the scan falls back to the candle-native path on CUDA
+//! (the fused scan is a CPU custom op) and CTC runs on CPU on either device. Diagnostics:
+//! `--logit-match` (train≡infer), `--bench-scan` (scan A/B).
 
 use candle_core::{CpuStorage, CustomOp1, CustomOp2, Device, Layout, Result, Shape, Tensor};
 use candle_nn::{
@@ -278,7 +279,9 @@ impl Block {
         // --- diagonal SSM sub-layer (residual) ---
         let u = self.ssm_in.forward(&self.ln1.forward(x)?)?; // [T, d]
         let a = sigmoid(&self.decay)?; // [d]
-        let h_seq = if self.fused {
+                                       // Fused scan is a CPU-only custom op; on CUDA fall back to the candle-native
+                                       // (device-agnostic) scan so the model runs on the GPU.
+        let h_seq = if self.fused && matches!(a.device(), Device::Cpu) {
             fused_scan(&a, &u)?
         } else {
             naive_scan(&a, &u)?
@@ -326,6 +329,40 @@ impl Model {
     }
 }
 
+/// SpecAugment (training only): zero a few frequency bands and time spans of a `[T,d]`
+/// feature tensor, re-randomized each call. Implemented as broadcast masks (device-
+/// agnostic), so it runs identically on CPU/CUDA. Masked → 0, which is ≈ the CMVN mean.
+fn spec_augment(x: &Tensor, rng: &mut u64) -> Result<Tensor> {
+    let (t, d) = x.dims2()?;
+    let mut next = |rng: &mut u64| {
+        *rng ^= *rng << 13;
+        *rng ^= *rng >> 7;
+        *rng ^= *rng << 17;
+        *rng as usize
+    };
+    let mut fm = vec![1f32; d]; // 2 freq masks, width ≤ 8 of n_mels
+    for _ in 0..2 {
+        let w = next(rng) % 8 + 1;
+        let s = next(rng) % d;
+        for v in fm.iter_mut().take((s + w).min(d)).skip(s) {
+            *v = 0.0;
+        }
+    }
+    let mut tm = vec![1f32; t]; // 2 time masks, width ≤ min(20, T/10)
+    let tw = (t / 10).clamp(1, 20);
+    for _ in 0..2 {
+        let w = next(rng) % tw + 1;
+        let s = next(rng) % t;
+        for v in tm.iter_mut().take((s + w).min(t)).skip(s) {
+            *v = 0.0;
+        }
+    }
+    let dev = x.device();
+    let fmask = Tensor::from_vec(fm, (1, d), dev)?;
+    let tmask = Tensor::from_vec(tm, (t, 1), dev)?;
+    Ok(x.broadcast_mul(&fmask)?.broadcast_mul(&tmask)?)
+}
+
 /// Flatten log-mel `frames` (`T x n_mels`) into a candle `[T, n_mels]` tensor.
 fn frames_to_tensor(frames: &[Vec<f32>], dev: &Device) -> anyhow::Result<Tensor> {
     let t = frames.len();
@@ -345,7 +382,8 @@ fn main() -> anyhow::Result<()> {
         .unwrap_or(400);
     let lr: f64 = arg_val("--lr").and_then(|s| s.parse().ok()).unwrap_or(2e-3);
     let fused = arg_val("--scan").map(|s| s != "naive").unwrap_or(true);
-    // Corpus-training knobs (used with --manifest).
+    let specaug = !args.iter().any(|a| a == "--no-specaug"); // SpecAugment on by default
+                                                             // Corpus-training knobs (used with --manifest).
     let epochs: usize = arg_val("--epochs")
         .and_then(|s| s.parse().ok())
         .unwrap_or(1);
@@ -480,18 +518,28 @@ fn main() -> anyhow::Result<()> {
                 idx.swap(i, (rng as usize) % (i + 1));
             }
         };
+        println!("  specaug={specaug}, device={dev:?}");
         let t0 = std::time::Instant::now();
         let mut steps_done = 0usize;
+        let mut aug_rng = 0x9E37_79B9_7F4A_7C15u64;
         for epoch in 0..epochs {
             let mut idx: Vec<usize> = (0..n).collect();
             shuffle(&mut idx);
             let (mut epoch_loss, mut nb) = (0f32, 0usize);
             for chunk in idx.chunks(batch) {
-                let mut loss = Tensor::zeros((), candle_core::DType::F32, &dev)?;
+                // CTC is a CPU custom op → accumulate loss on CPU (no-op on a CPU run,
+                // a small logits copy on CUDA), so the same loop trains on either device.
+                let mut loss = Tensor::zeros((), candle_core::DType::F32, &Device::Cpu)?;
                 for &ci in chunk {
                     let (x, tgt, _) = &train_set[ci];
+                    let xin = if specaug {
+                        spec_augment(x, &mut aug_rng)?
+                    } else {
+                        x.clone()
+                    };
+                    let logits = model.forward(&xin)?.to_device(&Device::Cpu)?;
                     loss = (loss
-                        + model.forward(x)?.apply_op1(CtcOp {
+                        + logits.apply_op1(CtcOp {
                             target: tgt.clone(),
                         })?)?;
                 }
