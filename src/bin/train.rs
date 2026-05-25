@@ -135,6 +135,79 @@ fn fused_scan(a: &Tensor, u: &Tensor) -> Result<Tensor> {
     a.contiguous()?.apply_op2(&u.contiguous()?, ScanOp)
 }
 
+/// Chunked/parallel diagonal-SSM scan, pure candle ops (device-agnostic → runs fast on
+/// CUDA, unlike the CPU-only fused op). Splits `T` into chunks of `L`:
+///   h_{s+i} = a^{i+1}·H_prev + Σ_{j≤i} a^{i-j}·b_{s+j},   b = (1−a)·u
+/// The intra-chunk term is a per-channel `[L,L]` decay-matrix **matmul** (parallel over
+/// i and the batch); only the `T/L` chunk-end states are carried sequentially. Turns the
+/// O(T) tiny-op scan into a handful of big matmuls + an O(T/L) carry.
+fn chunked_scan(a: &Tensor, u: &Tensor, l: usize) -> Result<Tensor> {
+    let (bsz, t, d) = u.dims3()?;
+    let (dev, dt) = (u.device(), u.dtype());
+    let b = u.broadcast_mul(&a.affine(-1.0, 1.0)?)?; // (1−a)⊙u  [B,T,d]
+    let nc = t.div_ceil(l);
+    let tp = nc * l;
+    let b = if tp > t { b.pad_with_zeros(1, 0, tp - t)? } else { b };
+    let bc = b.reshape((bsz, nc, l, d))?; // [B,nc,L,d]
+
+    let lna = a.log()?; // [d]
+    // decay matrix M[c,i,j] = a_c^(i-j) for i≥j else 0
+    let mut em = vec![0f32; l * l];
+    let mut tri = vec![0f32; l * l];
+    for i in 0..l {
+        for j in 0..l {
+            em[i * l + j] = i as f32 - j as f32;
+            if i >= j {
+                tri[i * l + j] = 1.0;
+            }
+        }
+    }
+    let em = Tensor::from_vec(em, (1, l, l), dev)?.to_dtype(dt)?;
+    let tri = Tensor::from_vec(tri, (1, l, l), dev)?.to_dtype(dt)?;
+    let m = lna
+        .reshape((d, 1, 1))?
+        .broadcast_mul(&em)?
+        .exp()?
+        .broadcast_mul(&tri)?
+        .contiguous()?; // [d,L,L]
+
+    // intra[b,c,i,:] = Σ_j M[:,i,j]·b[b,c,j,:]  — per-channel [L,L]@[L,N] matmul
+    let x = bc.permute((3, 0, 1, 2))?.reshape((d, bsz * nc, l))?.transpose(1, 2)?.contiguous()?; // [d,L,B·nc]
+    let intra = m.matmul(&x)?; // [d,L,B·nc]
+    let intra = intra
+        .transpose(1, 2)?
+        .reshape((d, bsz, nc, l))?
+        .permute((1, 2, 3, 0))?
+        .contiguous()?; // [B,nc,L,d]
+
+    // chunk-end carry: H_c = a^L·H_{c-1} + intra[:,:,L-1,:]; H_prev[c] = H_{c-1} (enters chunk c)
+    let last_intra = intra.narrow(2, l - 1, 1)?.squeeze(2)?; // [B,nc,d]
+    let a_l = lna.affine(l as f64, 0.0)?.exp()?; // a^L  [d]
+    let mut hstate = Tensor::zeros((bsz, d), dt, dev)?;
+    let mut h_prevs = Vec::with_capacity(nc);
+    for c in 0..nc {
+        h_prevs.push(hstate.clone());
+        let li = last_intra.narrow(1, c, 1)?.squeeze(1)?; // [B,d]
+        hstate = (a_l.broadcast_mul(&hstate)? + li)?;
+    }
+    let h_prev = Tensor::stack(&h_prevs, 1)?; // [B,nc,d]
+
+    // pw[i,:] = a^(i+1)  → carry[b,c,i,:] = pw[i]·H_prev[b,c,:]
+    let ip1: Vec<f32> = (0..l).map(|i| (i + 1) as f32).collect();
+    let pw = Tensor::from_vec(ip1, (l, 1), dev)?
+        .to_dtype(dt)?
+        .broadcast_mul(&lna.reshape((1, d))?)?
+        .exp()?; // [L,d]
+    let carry = h_prev.reshape((bsz, nc, 1, d))?.broadcast_mul(&pw.reshape((1, 1, l, d))?)?; // [B,nc,L,d]
+
+    let h = (intra + carry)?.reshape((bsz, tp, d))?;
+    if tp > t {
+        h.narrow(1, 0, t)
+    } else {
+        Ok(h)
+    }
+}
+
 /// Isolated, in-process scan A/B: time forward+backward of each variant on a fixed
 /// `[T,d]` input, warm, many reps — so the signal isn't swamped by `cargo`/IO noise.
 fn bench_scan(dev: &Device) -> anyhow::Result<()> {
@@ -176,7 +249,70 @@ fn bench_scan(dev: &Device) -> anyhow::Result<()> {
         let ms = t0.elapsed().as_secs_f64() * 1e3 / reps as f64;
         println!("  {name:>5}: {ms:.3} ms / fwd+bwd");
     }
+
+    // Batched A/B: fused custom-op vs chunked/parallel scan, [B,T,d].
+    let (bsz, breps) = (8usize, 100usize);
+    let ub = vb.get_with_hints(
+        (bsz, t, d),
+        "ub",
+        candle_nn::Init::Randn {
+            mean: 0.0,
+            stdev: 1.0,
+        },
+    )?;
+    println!("batched scan A/B (B={bsz}, T={t}, d={d}, {breps} reps, fwd+bwd):");
+    for (name, chunked) in [("fused", false), ("chunked", true)] {
+        let run = || -> Result<f32> {
+            let a = sigmoid(&a_logit)?;
+            let h = if chunked {
+                chunked_scan(&a, &ub, 64)?
+            } else {
+                fused_scan(&a, &ub)?
+            };
+            let loss = h.sqr()?.sum_all()?;
+            let grads = loss.backward()?;
+            grads.get(&ub).map(|g| g.sum_all()).transpose()?;
+            loss.to_scalar::<f32>()
+        };
+        for _ in 0..5 {
+            run()?;
+        }
+        let t0 = Instant::now();
+        for _ in 0..breps {
+            run()?;
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1e3 / breps as f64;
+        println!("  {name:>7}: {ms:.3} ms / fwd+bwd");
+    }
     Ok(())
+}
+
+/// Verify the chunked/parallel scan reproduces the exact sequential recurrence (the fused
+/// op) across several chunk lengths and shapes — including `L` that doesn't divide `T`.
+/// This is the GPU scan, so getting the decay-matrix / carry algebra right matters.
+fn check_chunked(dev: &Device) -> anyhow::Result<()> {
+    println!("check-chunked: chunked/parallel scan vs sequential recurrence");
+    let mut worst = 0f32;
+    for &(bsz, t, d, l) in &[
+        (1usize, 100usize, 8usize, 16usize), // L divides T
+        (3, 97, 16, 16),                     // L does NOT divide T (padding path)
+        (2, 200, 192, 64),                   // config-S-ish d, realistic L
+        (4, 13, 4, 64),                      // T < L (single padded chunk)
+    ] {
+        let a = sigmoid(&Tensor::randn(0f32, 1.5, d, dev)?)?; // decay in (0,1)
+        let u = Tensor::randn(0f32, 1.0, (bsz, t, d), dev)?;
+        let seq = fused_scan(&a, &u)?; // exact sequential reference (batched ScanOp)
+        let chk = chunked_scan(&a, &u, l)?;
+        let diff = (seq - chk)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        println!("  B={bsz:>2} T={t:>3} d={d:>3} L={l:>2} → max |Δ| = {diff:.2e}");
+        worst = worst.max(diff);
+    }
+    if worst < 1e-3 {
+        println!("✅ chunked scan ≡ sequential (worst |Δ| = {worst:.2e})");
+        Ok(())
+    } else {
+        anyhow::bail!("chunked scan diverges from sequential: worst |Δ| = {worst:.3e}")
+    }
 }
 
 /// Verify train≡infer: save a random candle config-S model, load it into the hand-rolled
@@ -317,24 +453,15 @@ impl Block {
     /// clips at once) instead of per-clip — amortizing op/kernel launches across the batch.
     /// Causal, so right-padding never corrupts valid (earlier) frames.
     fn forward_batch(&self, x: &Tensor) -> Result<Tensor> {
-        let (bsz, t, d) = x.dims3()?;
         let u = self.ssm_in.forward(&self.ln1.forward(x)?)?; // [B,T,d]
         let a = sigmoid(&self.decay)?; // [d]
         let h_seq = if matches!(a.device(), Device::Cpu) {
-            // Fused batched scan: one custom-op node (tight Rust over B·T), no per-step
-            // autograd graph — keeps the batched matmul win without the slow candle scan.
+            // CPU: fused batched scan (one custom-op node, tight Rust over B·T).
             a.contiguous()?.apply_op2(&u.contiguous()?, ScanOp)? // [B,T,d]
         } else {
-            // Candle-native batched scan on CUDA (one [B,d] op per step, all clips at once).
-            let oma = a.affine(-1.0, 1.0)?;
-            let mut h = Tensor::zeros((bsz, d), x.dtype(), x.device())?;
-            let mut hs = Vec::with_capacity(t);
-            for ti in 0..t {
-                let u_t = u.narrow(1, ti, 1)?.squeeze(1)?;
-                h = (a.broadcast_mul(&h)? + oma.broadcast_mul(&u_t)?)?;
-                hs.push(h.clone());
-            }
-            Tensor::stack(&hs, 1)?
+            // CUDA: chunked/parallel scan (big matmuls, O(T/L) carry) — the fused op is
+            // CPU-only, and a per-timestep candle scan is kernel-launch-bound on GPU.
+            chunked_scan(&a, &u, 64)?
         };
         let gated = h_seq.mul(&sigmoid(&h_seq)?)?; // SiLU
         let x = (x + self.ssm_out.forward(&gated)?)?;
@@ -391,7 +518,7 @@ impl Model {
 /// agnostic), so it runs identically on CPU/CUDA. Masked → 0, which is ≈ the CMVN mean.
 fn spec_augment(x: &Tensor, rng: &mut u64) -> Result<Tensor> {
     let (t, d) = x.dims2()?;
-    let mut next = |rng: &mut u64| {
+    let next = |rng: &mut u64| {
         *rng ^= *rng << 13;
         *rng ^= *rng >> 7;
         *rng ^= *rng << 17;
@@ -453,6 +580,9 @@ fn main() -> anyhow::Result<()> {
     }
     if args.iter().any(|a| a == "--logit-match") {
         return logit_match(&dev);
+    }
+    if args.iter().any(|a| a == "--check-chunked") {
+        return check_chunked(&dev);
     }
 
     // n_mels comes from the real frontend so train ≡ inference features.
