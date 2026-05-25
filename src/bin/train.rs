@@ -384,6 +384,175 @@ fn logit_match(dev: &Device) -> anyhow::Result<()> {
     }
 }
 
+/// Head-to-head test of the claim "we only need the forward pass, no backward pass."
+///
+/// Same model, same init weights, same synthetic memorization task (overfit a few clips —
+/// the yardstick that proved backprop works). Two ways to set the 1.35 M weights:
+///   • backprop  — 1 forward + 1 backward per step (exact gradient).
+///   • ES        — gradient-FREE: perturb weights, keep what lowers the *forward* CTC loss
+///                 (antithetic evolution strategies). Zero backward passes, ever.
+/// We report final CTC loss + CER for each, and the forward-pass budget ES spent. If ES
+/// fits the data, forward-only training is viable; if it stalls while backprop nails it,
+/// the backward pass is doing real, hard-to-replace work.
+fn prove_forward_only(dev: &Device, args: &[String]) -> anyhow::Result<()> {
+    use candle_core::DType;
+    let av = |k: &str| {
+        args.windows(2)
+            .find(|w| w[0] == k)
+            .and_then(|w| w[1].parse::<f64>().ok())
+    };
+    let bp_steps = av("--bp-steps").map(|x| x as usize).unwrap_or(400);
+    let es_steps = av("--es-steps").map(|x| x as usize).unwrap_or(400);
+    let es_n = av("--es-n").map(|x| x as usize).unwrap_or(20); // population (antithetic pairs)
+    let sigma = av("--es-sigma").unwrap_or(0.05);
+    let es_lr = av("--es-lr").unwrap_or(0.2);
+    let bp_lr = av("--bp-lr").unwrap_or(3e-3);
+
+    let fe = MelFrontend::new_16k();
+    let cfg = Config::small(fe.n_mels, true);
+
+    // Synthetic overfit task: K fixed clips with random features + random target strings.
+    let (k, t) = (3usize, 60usize);
+    let mut s = 0xC0FFEE_1234u64;
+    let rnd = |s: &mut u64| {
+        *s ^= *s << 13;
+        *s ^= *s >> 7;
+        *s ^= *s << 17;
+        (*s >> 40) as f32 / (1u32 << 24) as f32
+    };
+    let mut clips: Vec<(Tensor, Vec<usize>)> = Vec::new();
+    for _ in 0..k {
+        let feats: Vec<f32> = (0..t * fe.n_mels).map(|_| rnd(&mut s) - 0.5).collect();
+        let x = Tensor::from_vec(feats, (t, fe.n_mels), dev)?;
+        let llen = 4 + (rnd(&mut s) * 4.0) as usize; // 4..7 labels
+        let labels: Vec<usize> = (0..llen).map(|_| 1 + (rnd(&mut s) * 27.0) as usize).collect();
+        clips.push((x, labels));
+    }
+    let targets: Vec<String> = clips
+        .iter()
+        .map(|(_, l)| {
+            l.iter()
+                .filter_map(|&i| vocalize::decode::idx_to_char(i))
+                .collect()
+        })
+        .collect();
+
+    // One model; both arms reset to the SAME init and mutate these vars in place.
+    let varmap = VarMap::new();
+    let model = Model::new(&cfg, VarBuilder::from_varmap(&varmap, DType::F32, dev))?;
+    let vars = varmap.all_vars();
+    // copy(): snapshots need independent storage — Var::set rejects a tensor that shares
+    // storage with the variable ("derived from its value").
+    let init: Vec<Tensor> = vars.iter().map(|v| v.as_tensor().copy()).collect::<Result<_>>()?;
+    let nparams: usize = init.iter().map(|t| t.elem_count()).sum();
+    let restore = |vars: &[candle_core::Var], init: &[Tensor]| -> Result<()> {
+        for (v, w) in vars.iter().zip(init) {
+            v.set(w)?;
+        }
+        Ok(())
+    };
+
+    // Forward-only loss/decode (pure: candle forward + pure-Rust CTC loss; no autograd used).
+    let eval = |m: &Model| -> anyhow::Result<(f32, f32)> {
+        let (mut loss, mut cer_sum) = (0f32, 0f32);
+        for (i, (x, lab)) in clips.iter().enumerate() {
+            let rows = m.forward(x)?.to_vec2::<f32>()?;
+            loss += ctc_loss(&rows, lab).loss;
+            let hyp: String = greedy_collapse(&rows)
+                .iter()
+                .filter_map(|&j| vocalize::decode::idx_to_char(j))
+                .collect();
+            cer_sum += cer(&targets[i], &hyp);
+        }
+        Ok((loss / k as f32, cer_sum / k as f32))
+    };
+
+    println!("prove forward-only — config-S {:.2} M params, {k} synthetic clips (T={t})", nparams as f64 / 1e6);
+    let (l0, c0) = eval(&model)?;
+    println!("  init (untrained, forward only): loss {l0:.3}, CER {:.0}%", c0 * 100.0);
+
+    // ---- Arm A: backprop (forward + backward) ----
+    restore(&vars, &init)?;
+    let mut opt = AdamW::new(vars.clone(), ParamsAdamW { lr: bp_lr, ..Default::default() })?;
+    let xb = Tensor::stack(&clips.iter().map(|(x, _)| x.clone()).collect::<Vec<_>>(), 0)?;
+    for step in 0..bp_steps {
+        let logits = model.forward_batch(&xb)?;
+        let mut loss = Tensor::zeros((), DType::F32, &Device::Cpu)?;
+        for (bp, (_, lab)) in clips.iter().enumerate() {
+            let lg = logits.narrow(0, bp, 1)?.squeeze(0)?.to_device(&Device::Cpu)?;
+            loss = (loss + lg.apply_op1(CtcOp { target: lab.clone() })?)?;
+        }
+        opt.backward_step(&loss)?;
+        if step % 100 == 0 || step == bp_steps - 1 {
+            let (l, c) = eval(&model)?;
+            println!("  backprop step {step:>4}: loss {l:.4}, CER {:.0}%", c * 100.0);
+        }
+    }
+    let (bp_loss, bp_cer) = eval(&model)?;
+
+    // ---- Arm B: forward-only ES (zero backward passes) ----
+    // OpenAI-ES style: antithetic pairs + standardized fitness differences (scale-free →
+    // stable regardless of loss magnitude). θ ← θ − (lr/N)·Σ ẑᵢ·εᵢ, ẑ = standardize(L⁺−L⁻).
+    restore(&vars, &init)?;
+    let mut fwd_evals = 0usize;
+    for step in 0..es_steps {
+        let base: Vec<Tensor> = vars.iter().map(|v| v.as_tensor().copy()).collect::<Result<_>>()?;
+        let mut noises: Vec<Vec<Tensor>> = Vec::with_capacity(es_n);
+        let mut diffs: Vec<f32> = Vec::with_capacity(es_n);
+        for _ in 0..es_n {
+            let noise: Vec<Tensor> = base
+                .iter()
+                .map(|t| Tensor::randn(0f32, 1.0, t.dims(), dev))
+                .collect::<Result<_>>()?;
+            for ((v, b), n) in vars.iter().zip(&base).zip(&noise) {
+                v.set(&(b + n.affine(sigma, 0.0)?)?)?; // θ + σ·ε
+            }
+            let lp = eval(&model)?.0;
+            for ((v, b), n) in vars.iter().zip(&base).zip(&noise) {
+                v.set(&(b - n.affine(sigma, 0.0)?)?)?; // θ − σ·ε
+            }
+            let lm = eval(&model)?.0;
+            fwd_evals += 2 * k;
+            diffs.push(lp - lm);
+            noises.push(noise);
+        }
+        // standardize the fitness differences → bounded, scale-free update (no explosion)
+        let mean = diffs.iter().sum::<f32>() / es_n as f32;
+        let sd = (diffs.iter().map(|d| (d - mean).powi(2)).sum::<f32>() / es_n as f32).sqrt() + 1e-8;
+        let mut grad: Vec<Tensor> = base
+            .iter()
+            .map(|t| Tensor::zeros(t.dims(), DType::F32, dev))
+            .collect::<Result<_>>()?;
+        for (d, noise) in diffs.iter().zip(&noises) {
+            let coef = ((d - mean) / sd) as f64;
+            for (g, n) in grad.iter_mut().zip(noise) {
+                *g = (&*g + n.affine(coef, 0.0)?)?;
+            }
+        }
+        for ((v, b), g) in vars.iter().zip(&base).zip(&grad) {
+            v.set(&(b - g.affine(es_lr / es_n as f64, 0.0)?)?)?;
+        }
+        if step % 50 == 0 || step == es_steps - 1 {
+            let (l, c) = eval(&model)?;
+            println!("  ES step {step:>4}: loss {l:.4}, CER {:.0}%  ({fwd_evals} fwd evals)", c * 100.0);
+        }
+    }
+    let (es_loss, es_cer) = eval(&model)?;
+
+    println!("\n=== verdict (overfit {k} clips, {:.2} M params) ===", nparams as f64 / 1e6);
+    println!(
+        "  backprop      : loss {bp_loss:.4}, CER {:.0}%  in {bp_steps} steps ({} fwd + {} bwd)",
+        bp_cer * 100.0,
+        bp_steps,
+        bp_steps
+    );
+    println!(
+        "  forward-only ES: loss {es_loss:.4}, CER {:.0}%  in {es_steps} steps ({fwd_evals} fwd, 0 bwd)",
+        es_cer * 100.0
+    );
+    Ok(())
+}
+
 /// Model size. Config-S: d=192, 6 layers, MLP 2×, ≈1.36 M params. The MLP was 4× (the
 /// dominant matmul FLOPs) but profiling put backward gradient-compute at 78% of a CPU
 /// step, so the MLP was halved to 2× — ~1.4× faster/step on CPU, ~40% fewer params.
@@ -606,6 +775,9 @@ fn main() -> anyhow::Result<()> {
     }
     if args.iter().any(|a| a == "--check-chunked") {
         return check_chunked(&dev);
+    }
+    if args.iter().any(|a| a == "--prove-forward-only") {
+        return prove_forward_only(&dev, &args);
     }
 
     // n_mels comes from the real frontend so train ≡ inference features.
