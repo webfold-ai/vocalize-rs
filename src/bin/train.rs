@@ -291,7 +291,17 @@ fn bench_scan(dev: &Device) -> anyhow::Result<()> {
 /// op) across several chunk lengths and shapes — including `L` that doesn't divide `T`.
 /// This is the GPU scan, so getting the decay-matrix / carry algebra right matters.
 fn check_chunked(dev: &Device) -> anyhow::Result<()> {
-    println!("check-chunked: chunked/parallel scan vs sequential recurrence");
+    use vocalize::scan::scan_forward_batch;
+    println!("check-chunked: chunked/parallel scan ({dev:?}) vs pure-Rust sequential recurrence");
+    // Ground truth is the CPU pure-Rust scan; chunked runs on `dev` (CUDA when built
+    // --features cuda), so this validates the actual device kernels, not just the math.
+    let mut rng = 0x9e3779b97f4a7c15u64;
+    let mut rand = |lo: f32, hi: f32| {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        lo + (hi - lo) * ((rng >> 40) as f32 / (1u32 << 24) as f32)
+    };
     let mut worst = 0f32;
     for &(bsz, t, d, l) in &[
         (1usize, 100usize, 8usize, 16usize), // L divides T
@@ -299,11 +309,17 @@ fn check_chunked(dev: &Device) -> anyhow::Result<()> {
         (2, 200, 192, 64),                   // config-S-ish d, realistic L
         (4, 13, 4, 64),                      // T < L (single padded chunk)
     ] {
-        let a = sigmoid(&Tensor::randn(0f32, 1.5, d, dev)?)?; // decay in (0,1)
-        let u = Tensor::randn(0f32, 1.0, (bsz, t, d), dev)?;
-        let seq = fused_scan(&a, &u)?; // exact sequential reference (batched ScanOp)
-        let chk = chunked_scan(&a, &u, l)?;
-        let diff = (seq - chk)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        let a_vec: Vec<f32> = (0..d).map(|_| rand(0.05, 0.95)).collect(); // decay in (0,1)
+        let u_vec: Vec<f32> = (0..bsz * t * d).map(|_| rand(-1.0, 1.0)).collect();
+        let seq = scan_forward_batch(&a_vec, &u_vec, bsz, t, d); // ground truth (CPU Rust)
+        let a = Tensor::from_vec(a_vec, d, dev)?;
+        let u = Tensor::from_vec(u_vec, (bsz, t, d), dev)?;
+        let chk = chunked_scan(&a, &u, l)?.flatten_all()?.to_vec1::<f32>()?;
+        let diff = seq
+            .iter()
+            .zip(&chk)
+            .map(|(s, c)| (s - c).abs())
+            .fold(0f32, f32::max);
         println!("  B={bsz:>2} T={t:>3} d={d:>3} L={l:>2} → max |Δ| = {diff:.2e}");
         worst = worst.max(diff);
     }
