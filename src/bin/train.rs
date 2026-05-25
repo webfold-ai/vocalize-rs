@@ -117,6 +117,66 @@ impl CustomOp1 for CtcOp {
     }
 }
 
+/// **Batched CTC over a padded `[B,Tmax,V]` minibatch — one custom-op node.** `cpu_fwd`
+/// runs `ctc_loss` ONCE per clip (in parallel over B via rayon, on each clip's valid
+/// `lens[b]` frames), sums the losses, and caches the `[B,Tmax,V]` gradient; `bwd` returns
+/// the cache. Two wins over the per-clip `CtcOp`: the forward-backward DP runs **once** (the
+/// old op recomputed it in `bwd`), and it runs **across all cores** — CTC was the measured
+/// per-step bottleneck (the model sat at 0% GPU waiting on it). Also one GPU→CPU copy, not B.
+struct CtcBatchOp {
+    targets: Vec<Vec<usize>>,
+    lens: Vec<usize>,
+    grad: std::sync::Mutex<Option<Vec<f32>>>,
+}
+
+impl CustomOp1 for CtcBatchOp {
+    fn name(&self) -> &'static str {
+        "ctc_loss_batch"
+    }
+
+    fn cpu_fwd(&self, storage: &CpuStorage, layout: &Layout) -> Result<(CpuStorage, Shape)> {
+        use rayon::prelude::*;
+        let (b, tmax, v) = layout.shape().dims3()?;
+        let data = storage.as_slice::<f32>()?;
+        let off = layout.start_offset();
+        // Per clip: ctc_loss on its valid [lens[bi], V] slice — parallel over the batch.
+        let per_clip: Vec<(f32, Vec<f32>)> = (0..b)
+            .into_par_iter()
+            .map(|bi| {
+                let len = self.lens[bi];
+                let base = off + bi * tmax * v;
+                let rows: Vec<Vec<f32>> = (0..len)
+                    .map(|ti| data[base + ti * v..base + (ti + 1) * v].to_vec())
+                    .collect();
+                let out = ctc_loss(&rows, &self.targets[bi]);
+                (out.loss, out.grad_logits.into_iter().flatten().collect())
+            })
+            .collect();
+        // Sum losses; scatter each clip's grad into the padded [B,Tmax,V] buffer (pad = 0).
+        let mut grad = vec![0f32; b * tmax * v];
+        let mut total = 0f32;
+        for (bi, (loss, gflat)) in per_clip.into_iter().enumerate() {
+            total += loss;
+            let base = bi * tmax * v;
+            grad[base..base + gflat.len()].copy_from_slice(&gflat);
+        }
+        *self.grad.lock().unwrap() = Some(grad);
+        Ok((CpuStorage::F32(vec![total]), Shape::from(())))
+    }
+
+    fn bwd(&self, arg: &Tensor, _res: &Tensor, grad_res: &Tensor) -> Result<Option<Tensor>> {
+        let dims = arg.shape().clone();
+        let grad = self
+            .grad
+            .lock()
+            .unwrap()
+            .take()
+            .ok_or_else(|| candle_core::Error::Msg("CtcBatchOp: cpu_fwd must run before bwd".into()))?;
+        let g = Tensor::from_vec(grad, dims, arg.device())?;
+        Ok(Some(g.broadcast_mul(grad_res)?))
+    }
+}
+
 /// Naive per-timestep diagonal-SSM scan: T tiny tensor ops, each an autograd node.
 fn naive_scan(a: &Tensor, u: &Tensor) -> Result<Tensor> {
     let d = a.dims1()?;
@@ -1207,19 +1267,14 @@ fn main() -> anyhow::Result<()> {
                     ms_fwd += p.elapsed().as_secs_f64() * 1e3;
                 }
                 let p = now();
-                // CTC per clip on its valid frames; CPU op ⇒ accumulate loss on CPU.
-                let mut loss = Tensor::zeros((), candle_core::DType::F32, &Device::Cpu)?;
-                for (bpos, &ci) in chunk.iter().enumerate() {
-                    let lg = logits
-                        .narrow(0, bpos, 1)?
-                        .squeeze(0)?
-                        .narrow(0, 0, lens[bpos])?
-                        .to_device(&Device::Cpu)?;
-                    loss = (loss
-                        + lg.apply_op1(CtcOp {
-                            target: train_set[ci].1.clone(),
-                        })?)?;
-                }
+                // CTC for the whole minibatch: one CPU op, parallel over clips, single DP.
+                let targets: Vec<Vec<usize>> =
+                    chunk.iter().map(|&ci| train_set[ci].1.clone()).collect();
+                let loss = logits.to_device(&Device::Cpu)?.apply_op1(CtcBatchOp {
+                    targets,
+                    lens: lens.clone(),
+                    grad: std::sync::Mutex::new(None),
+                })?;
                 if profile {
                     ms_ctc += p.elapsed().as_secs_f64() * 1e3;
                 }
