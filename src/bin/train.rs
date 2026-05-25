@@ -197,6 +197,38 @@ fn fused_scan(a: &Tensor, u: &Tensor) -> Result<Tensor> {
     a.contiguous()?.apply_op2(&u.contiguous()?, ScanOp)
 }
 
+/// **Parallel rotor recurrence** `ψ_t = R(θ_t)ψ_{t-1} + b_t` — the input-selective unitary
+/// mixer, in pure candle ops (device-agnostic → runs on CUDA like `chunked_scan`, and is
+/// autograd-tracked, so no hand-written backward). SO(2) rotations commute, so the closed
+/// form is `ψ_t = R(Φ_t)·Σ_{j≤t} R(−Φ_j) b_j` with `Φ = cumsum(θ)` (proved equal to the
+/// sequential form by `rotor::tests::parallel_form_equals_sequential`). `θ`: `[..,d/2]`,
+/// `b`: `[..,d]` → `ψ`: `[..,d]`; planes pair channels `(2k, 2k+1)`.
+fn parallel_rotor(theta: &Tensor, b: &Tensor) -> Result<Tensor> {
+    let r2 = b.dims().len() == 2; // accept per-clip [T,·]; work batched [B,T,·]
+    let theta = if r2 { theta.unsqueeze(0)? } else { theta.clone() };
+    let b = if r2 { b.unsqueeze(0)? } else { b.clone() };
+    let (bs, t, d) = b.dims3()?;
+    let p = d / 2;
+    let phi = theta.cumsum(1)?; // Φ_t = cumsum_t θ      [B,T,p]
+    let (cos, sin) = (phi.cos()?, phi.sin()?);
+    let b3 = b.reshape((bs, t, p, 2))?; // split planes → bx,by [B,T,p]
+    let bx = b3.narrow(3, 0, 1)?.squeeze(3)?;
+    let by = b3.narrow(3, 1, 1)?.squeeze(3)?;
+    // c_j = R(−Φ_j) b_j : cx = cosΦ·bx + sinΦ·by ; cy = −sinΦ·bx + cosΦ·by
+    let cx = ((&cos * &bx)? + (&sin * &by)?)?;
+    let cy = ((&cos * &by)? - (&sin * &bx)?)?;
+    let (sx, sy) = (cx.cumsum(1)?, cy.cumsum(1)?); // S_t = cumsum_t c
+    // ψ_t = R(Φ_t)·S_t : px = cosΦ·sx − sinΦ·sy ; py = sinΦ·sx + cosΦ·sy
+    let px = ((&cos * &sx)? - (&sin * &sy)?)?;
+    let py = ((&sin * &sx)? + (&cos * &sy)?)?;
+    let psi = Tensor::stack(&[px, py], 3)?.reshape((bs, t, d))?; // re-interleave planes
+    if r2 {
+        Ok(psi.squeeze(0)?)
+    } else {
+        Ok(psi)
+    }
+}
+
 /// Chunked/parallel diagonal-SSM scan, pure candle ops (device-agnostic → runs fast on
 /// CUDA, unlike the CPU-only fused op). Splits `T` into chunks of `L`:
 ///   h_{s+i} = a^{i+1}·H_prev + Σ_{j≤i} a^{i-j}·b_{s+j},   b = (1−a)·u
@@ -401,20 +433,7 @@ fn check_chunked(dev: &Device) -> anyhow::Result<()> {
 fn logit_match(dev: &Device) -> anyhow::Result<()> {
     use vocalize::model::AcousticModel;
     let fe = MelFrontend::new_16k();
-    let cfg = Config::small(fe.n_mels, true);
-    let varmap = VarMap::new();
-    let vb = VarBuilder::from_varmap(&varmap, candle_core::DType::F32, dev);
-    let model = Model::new(&cfg, vb)?;
-    // Randomize the decay vars too (they init to 0) so the SSM isn't trivial.
-    let ckpt = std::env::temp_dir().join("vocalize_logitmatch.safetensors");
-    let ckpt = ckpt.to_string_lossy().into_owned();
-    varmap.save(&ckpt)?;
-
-    let hand = AcousticModel::load_weights(&ckpt)?;
-    let _ = std::fs::remove_file(&ckpt);
-
-    // Same input fed to both. Use the hand-rolled scan path on the candle side too
-    // (cfg.fused_scan = true) — fused == naive numerically.
+    // Shared input fed to both backends.
     let t = 16usize;
     let frames: Vec<Vec<f32>> = (0..t)
         .map(|i| {
@@ -424,26 +443,38 @@ fn logit_match(dev: &Device) -> anyhow::Result<()> {
         })
         .collect();
     let x = frames_to_tensor(&frames, dev)?;
-    let candle_logits = model.forward(&x)?.to_vec2::<f32>()?;
-    let hand_logits = hand.forward(&frames);
 
-    let mut max_abs = 0f32;
-    for (cr, hr) in candle_logits.iter().zip(&hand_logits) {
-        for (c, h) in cr.iter().zip(hr) {
-            max_abs = max_abs.max((c - h).abs());
+    println!("logit-match: candle (train) vs hand-rolled model.rs (infer), both mixers");
+    // Gate BOTH temporal mixers: diagonal SSM and the rotor. Each builds a candle model,
+    // saves it, reloads via the f32 inference path, and compares logits on the same input.
+    for rotor in [false, true] {
+        let mut cfg = Config::small(fe.n_mels, true);
+        cfg.rotor = rotor;
+        let varmap = VarMap::new();
+        let vb = VarBuilder::from_varmap(&varmap, candle_core::DType::F32, dev);
+        let model = Model::new(&cfg, vb)?;
+        let ckpt = std::env::temp_dir().join("vocalize_logitmatch.safetensors");
+        let ckpt = ckpt.to_string_lossy().into_owned();
+        varmap.save(&ckpt)?;
+        let hand = AcousticModel::load_weights(&ckpt)?;
+        let _ = std::fs::remove_file(&ckpt);
+
+        let candle_logits = model.forward(&x)?.to_vec2::<f32>()?;
+        let hand_logits = hand.forward(&frames);
+        let mut max_abs = 0f32;
+        for (cr, hr) in candle_logits.iter().zip(&hand_logits) {
+            for (c, h) in cr.iter().zip(hr) {
+                max_abs = max_abs.max((c - h).abs());
+            }
+        }
+        let mixer = if rotor { "rotor   " } else { "diagonal" };
+        println!("  [{mixer}] T={t}, vocab={} → max |Δlogit| = {max_abs:.2e}", cfg.vocab);
+        if max_abs >= 1e-3 {
+            anyhow::bail!("[{mixer}] logit mismatch {max_abs:.3e} ≥ 1e-3 — inference math diverges from training");
         }
     }
-    println!("logit-match: config-S candle vs hand-rolled model.rs");
-    println!(
-        "  T={t}, n_mels={}, vocab={} → max |Δlogit| = {max_abs:.2e}",
-        fe.n_mels, cfg.vocab
-    );
-    if max_abs < 1e-3 {
-        println!("✅ train ≡ infer: the runtime model reproduces the trained model's logits.");
-        Ok(())
-    } else {
-        anyhow::bail!("logit mismatch {max_abs:.3e} ≥ 1e-3 — inference math diverges from training")
-    }
+    println!("✅ train ≡ infer: the runtime model reproduces the trained model's logits (both mixers).");
+    Ok(())
 }
 
 /// Head-to-head test of the claim "we only need the forward pass, no backward pass."
@@ -823,6 +854,7 @@ struct Config {
     mlp_mult: usize,
     vocab: usize,
     fused_scan: bool,
+    rotor: bool, // temporal mixer: rotor (input-selective) vs diagonal SSM (fixed decay)
 }
 impl Config {
     /// `n_mels` is taken from the live `dsp` frontend so train and inference agree.
@@ -834,6 +866,7 @@ impl Config {
             mlp_mult: 2,
             vocab: VOCAB,
             fused_scan,
+            rotor: false,
         }
     }
 }
@@ -842,13 +875,15 @@ impl Config {
 /// and an MLP sub-layer, each pre-normed with a residual connection.
 struct Block {
     ln1: LayerNorm,
-    ssm_in: Linear,  // d -> d
-    decay: Tensor,   // [d] trainable SSM decay logits; a = sigmoid(decay)
-    ssm_out: Linear, // d -> d
+    ssm_in: Linear,             // d -> d
+    decay: Tensor,              // [d] trainable SSM decay logits; a = sigmoid(decay)
+    theta_gen: Option<Linear>,  // d -> d/2 angle generator; Some(..) iff rotor mixer
+    ssm_out: Linear,            // d -> d
     ln2: LayerNorm,
     mlp1: Linear, // d -> mlp_mult·d
     mlp2: Linear, // mlp_mult·d -> d
     fused: bool,
+    rotor: bool,
 }
 
 /// A Linear whose weight+bias start at **zero**. Used for the residual-branch output
@@ -863,15 +898,22 @@ fn zero_linear(in_d: usize, out_d: usize, vb: VarBuilder) -> Result<Linear> {
 impl Block {
     fn new(cfg: &Config, vb: VarBuilder) -> Result<Self> {
         let d = cfg.d;
+        let theta_gen = if cfg.rotor {
+            Some(candle_nn::linear_no_bias(d, d / 2, vb.pp("theta_gen"))?)
+        } else {
+            None
+        };
         Ok(Self {
             ln1: candle_nn::layer_norm(d, 1e-5, vb.pp("ln1"))?,
             ssm_in: candle_nn::linear(d, d, vb.pp("ssm_in"))?,
             decay: vb.get_with_hints(d, "decay", candle_nn::Init::Const(0.0))?,
+            theta_gen,
             ssm_out: zero_linear(d, d, vb.pp("ssm_out"))?, // residual branch → identity at init
             ln2: candle_nn::layer_norm(d, 1e-5, vb.pp("ln2"))?,
             mlp1: candle_nn::linear(d, cfg.mlp_mult * d, vb.pp("mlp1"))?,
             mlp2: zero_linear(cfg.mlp_mult * d, d, vb.pp("mlp2"))?, // residual branch → identity
             fused: cfg.fused_scan,
+            rotor: cfg.rotor,
         })
     }
 
@@ -960,6 +1002,12 @@ impl Backend for CandleBackend<'_> {
     }
     fn scan(&mut self, blk: usize, u: &Tensor) -> anyhow::Result<Tensor> {
         let block = &self.m.blocks[blk];
+        if block.rotor {
+            // Rotor mixer: θ_t = theta_gen(u_t), additive term b_t = u_t. Parallel closed
+            // form runs on CPU/CUDA alike and is autograd-tracked (no custom backward).
+            let theta = block.theta_gen.as_ref().unwrap().forward(u)?; // [..,d/2]
+            return Ok(parallel_rotor(&theta, u)?);
+        }
         let a = sigmoid(&block.decay)?;
         let cpu = matches!(u.device(), Device::Cpu);
         let h = if u.dims().len() == 3 {
@@ -1073,6 +1121,9 @@ fn main() -> anyhow::Result<()> {
     // n_mels comes from the real frontend so train ≡ inference features.
     let fe = MelFrontend::new_16k();
     let mut cfg = Config::small(fe.n_mels, fused);
+    // Temporal mixer: --rotor swaps the fixed-decay diagonal SSM for the input-selective
+    // rotor (ψ_t = R(θ_t)ψ_{t-1} + u_t). Adds one [d/2,d] angle generator per block.
+    cfg.rotor = args.iter().any(|a| a == "--rotor");
     // Size overrides for a properly-sized model (defaults = config-S). model.rs infers the
     // shape from the checkpoint, so inference adapts with no change.
     if let Some(v) = arg_val("--dim").and_then(|s| s.parse().ok()) {
@@ -1084,13 +1135,18 @@ fn main() -> anyhow::Result<()> {
     if let Some(v) = arg_val("--mlp-mult").and_then(|s| s.parse().ok()) {
         cfg.mlp_mult = v;
     }
+    if cfg.rotor && cfg.d % 2 != 0 {
+        anyhow::bail!("--rotor needs an even --dim (got {}): SO(2) planes pair channels", cfg.d);
+    }
     println!("device: {dev:?}");
     println!(
-        "scan:   {}",
-        if fused {
-            "fused custom op"
+        "mixer:  {}",
+        if cfg.rotor {
+            "rotor (input-selective SO(2) recurrence)"
+        } else if fused {
+            "diagonal SSM (fixed decay, fused custom op)"
         } else {
-            "naive per-timestep"
+            "diagonal SSM (fixed decay, naive per-timestep)"
         }
     );
 
@@ -1460,4 +1516,39 @@ fn greedy_collapse(logits: &[Vec<f32>]) -> Vec<usize> {
         prev = best;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The candle `parallel_rotor` (tensor reshape/cumsum/stack — what runs on the GPU) must
+    /// match the f32 sequential `rotor_forward` (what runs at inference). This directly gates
+    /// the channel interleaving `(2k,2k+1)` and the prefix sums, which the zero-init
+    /// `--logit-match` can't see (ssm_out=0 gates the mixer branch off). Both rank-2 and rank-3.
+    #[test]
+    fn parallel_rotor_matches_f32_sequential() {
+        let dev = Device::Cpu;
+        let (t, d) = (40usize, 6usize);
+        let p = d / 2;
+        // Deterministic pseudo-random theta/b.
+        let theta_v: Vec<f32> = (0..t * p).map(|i| ((i * 13 % 97) as f32 / 97.0 - 0.5) * 1.4).collect();
+        let b_v: Vec<f32> = (0..t * d).map(|i| ((i * 31 % 89) as f32 / 89.0 - 0.5) * 2.0).collect();
+        let seq = vocalize::rotor::rotor_forward(&theta_v, &b_v, t, d);
+
+        // rank-2 [T,·]
+        let theta = Tensor::from_vec(theta_v.clone(), (t, p), &dev).unwrap();
+        let b = Tensor::from_vec(b_v.clone(), (t, d), &dev).unwrap();
+        let par: Vec<f32> = parallel_rotor(&theta, &b).unwrap().flatten_all().unwrap().to_vec1().unwrap();
+        let e2 = seq.iter().zip(&par).map(|(a, r)| (a - r).abs()).fold(0f32, f32::max);
+        assert!(e2 < 1e-4, "rank-2 parallel_rotor ≠ sequential: {e2}");
+
+        // rank-3 [B,T,·] with B=2 (second clip = same data, must reproduce per row)
+        let theta3 = theta.unsqueeze(0).unwrap().broadcast_as((2, t, p)).unwrap().contiguous().unwrap();
+        let b3 = b.unsqueeze(0).unwrap().broadcast_as((2, t, d)).unwrap().contiguous().unwrap();
+        let par3 = parallel_rotor(&theta3, &b3).unwrap();
+        let row0: Vec<f32> = par3.narrow(0, 0, 1).unwrap().flatten_all().unwrap().to_vec1().unwrap();
+        let e3 = seq.iter().zip(&row0).map(|(a, r)| (a - r).abs()).fold(0f32, f32::max);
+        assert!(e3 < 1e-4, "rank-3 parallel_rotor ≠ sequential: {e3}");
+    }
 }

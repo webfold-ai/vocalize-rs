@@ -34,17 +34,59 @@ fn rotate(psi: &[f32], theta: &[f32], d: usize, sign: f32) -> Vec<f32> {
 
 /// Forward rotor scan. `theta`: `T·(d/2)`, `b`: `T·d` → `ψ`: `T·d`, with `ψ_{-1} = 0`.
 pub fn rotor_forward(theta: &[f32], b: &[f32], t: usize, d: usize) -> Vec<f32> {
+    let mut prev = vec![0.0f32; d];
+    rotor_forward_init(theta, b, t, d, &mut prev)
+}
+
+/// Streaming forward: like [`rotor_forward`] but starts from `prev` (the carried `ψ_{-1}`)
+/// and leaves `prev = ψ_{T-1}`. Threading `prev` across calls is identical to one forward
+/// over the concatenation (the rotor is causal) — this is what the f32 inference path uses,
+/// the same way [`crate::scan`]'s diagonal SSM threads its hidden state.
+pub fn rotor_forward_init(theta: &[f32], b: &[f32], t: usize, d: usize, prev: &mut [f32]) -> Vec<f32> {
     debug_assert_eq!(d % 2, 0, "rotor state dim must be even (SO(2) planes)");
     debug_assert_eq!(theta.len(), t * (d / 2));
     debug_assert_eq!(b.len(), t * d);
+    debug_assert_eq!(prev.len(), d);
     let mut psi = vec![0.0f32; t * d];
-    let mut prev = vec![0.0f32; d];
     for ti in 0..t {
-        let rot = rotate(&prev, &theta[ti * (d / 2)..(ti + 1) * (d / 2)], d, 1.0);
+        let rot = rotate(prev, &theta[ti * (d / 2)..(ti + 1) * (d / 2)], d, 1.0);
         for j in 0..d {
             let v = rot[j] + b[ti * d + j];
             psi[ti * d + j] = v;
             prev[j] = v;
+        }
+    }
+    psi
+}
+
+/// Closed-form **parallel** rotor (reference): SO(2) rotations commute, so unrolling the
+/// recurrence gives `ψ_t = R(Φ_t)·Σ_{j≤t} R(−Φ_j) b_j` with `Φ_t = cumsum(θ)`. Two prefix
+/// sums (over `Φ` and over `R(−Φ)b`) plus pointwise rotations — no sequential dependence.
+/// Equals [`rotor_forward`] up to float error; this is the math the candle/GPU training
+/// path (`bin/train::parallel_rotor`) implements so it parallelizes instead of looping `T`.
+pub fn rotor_forward_parallel(theta: &[f32], b: &[f32], t: usize, d: usize) -> Vec<f32> {
+    debug_assert_eq!(d % 2, 0);
+    let p = d / 2;
+    let mut phi = vec![0.0f32; t * p]; // Φ_t = prefix sum of θ, per plane
+    for k in 0..p {
+        let mut acc = 0.0f32;
+        for ti in 0..t {
+            acc += theta[ti * p + k];
+            phi[ti * p + k] = acc;
+        }
+    }
+    let (mut sx, mut sy) = (vec![0.0f32; p], vec![0.0f32; p]); // running Σ R(−Φ_j) b_j
+    let mut psi = vec![0.0f32; t * d];
+    for ti in 0..t {
+        for k in 0..p {
+            let (c, s) = (phi[ti * p + k].cos(), phi[ti * p + k].sin());
+            let (bx, by) = (b[ti * d + 2 * k], b[ti * d + 2 * k + 1]);
+            // c_j = R(−Φ_j) b_j = ( c·bx + s·by, −s·bx + c·by ); accumulate
+            sx[k] += c * bx + s * by;
+            sy[k] += -s * bx + c * by;
+            // ψ_t = R(Φ_t)·S_t
+            psi[ti * d + 2 * k] = c * sx[k] - s * sy[k];
+            psi[ti * d + 2 * k + 1] = s * sx[k] + c * sy[k];
         }
     }
     psi
@@ -124,5 +166,23 @@ mod tests {
             max_err < 1e-3,
             "reversible reconstruction error must stay bounded over T={t}: {max_err}"
         );
+    }
+
+    #[test]
+    fn parallel_form_equals_sequential() {
+        // The closed-form ψ_t = R(Φ_t)Σ R(−Φ_j)b_j must equal the sequential recurrence —
+        // this is what lets the candle/GPU path parallelize. Check over a non-trivial T.
+        let (t, d) = (300, 8);
+        let mut rng = Lcg(0xf00d);
+        let theta: Vec<f32> = (0..t * (d / 2)).map(|_| rng.f() * 0.7).collect();
+        let b: Vec<f32> = (0..t * d).map(|_| rng.f()).collect();
+        let seq = rotor_forward(&theta, &b, t, d);
+        let par = rotor_forward_parallel(&theta, &b, t, d);
+        let max_err = seq
+            .iter()
+            .zip(&par)
+            .map(|(a, r)| (a - r).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err < 1e-3, "parallel ≠ sequential rotor: {max_err}");
     }
 }

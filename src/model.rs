@@ -19,6 +19,7 @@
 //! tanh-approx GELU, SiLU) and verified by `bin/train --logit-match`.
 
 use crate::arch::{self, Backend, Lin, Norm};
+use crate::rotor::rotor_forward_init;
 use anyhow::{bail, Context, Result};
 use safetensors::{Dtype, SafeTensors};
 
@@ -156,6 +157,39 @@ impl Scan {
     }
 }
 
+/// **Rotor mixer** — the input-selective unitary recurrence `ψ_t = R(θ_t)ψ_{t-1} + u_t`,
+/// `θ_t = theta_gen·u_t` (capacity in the angle generator). Drop-in alternative to [`Scan`]
+/// at the temporal-mixer seam; see [`crate::rotor`]. `theta_gen` maps `d → d/2` (one angle
+/// per SO(2) plane). The carried state `h` (d-dim) is `ψ_{t-1}`, threaded like the SSM's.
+struct Rotor {
+    theta_gen: Affine, // d -> d/2
+}
+impl Rotor {
+    fn apply(&self, u: &[Vec<f32>], h: &mut [f32]) -> Vec<Vec<f32>> {
+        let d = h.len();
+        let t = u.len();
+        let theta: Vec<f32> = self.theta_gen.apply(u).into_iter().flatten().collect();
+        let b: Vec<f32> = u.iter().flatten().copied().collect();
+        let psi = rotor_forward_init(&theta, &b, t, d, h);
+        psi.chunks_exact(d).map(|r| r.to_vec()).collect()
+    }
+}
+
+/// The block's temporal mixer: either the diagonal SSM or the rotor. Selected at load time
+/// by whether the checkpoint carries `theta_gen` (rotor) or `decay` (diagonal).
+enum Mixer {
+    Diag(Scan),
+    Rotor(Rotor),
+}
+impl Mixer {
+    fn apply(&self, u: &[Vec<f32>], h: &mut [f32]) -> Vec<Vec<f32>> {
+        match self {
+            Mixer::Diag(s) => s.apply(u, h),
+            Mixer::Rotor(r) => r.apply(u, h),
+        }
+    }
+}
+
 /// **Activation** — pointwise nonlinearity.
 #[derive(Clone, Copy)]
 enum Activation {
@@ -207,7 +241,7 @@ impl Config {
 struct Block {
     ln1: Normalize,
     ssm_in: Affine,
-    scan: Scan,
+    mixer: Mixer,
     ssm_out: Affine,
     ln2: Normalize,
     mlp1: Affine,
@@ -220,7 +254,7 @@ impl Block {
         Self {
             ln1: Normalize::unit(d),
             ssm_in: Affine::random(d, d, rng),
-            scan: Scan { decay: rng.fill(d, 1.0) },
+            mixer: Mixer::Diag(Scan { decay: rng.fill(d, 1.0) }),
             ssm_out: Affine::random(d, d, rng),
             ln2: Normalize::unit(d),
             mlp1: Affine::random(d, cfg.mlp_mult * d, rng),
@@ -266,7 +300,7 @@ impl Backend for F32Backend<'_> {
         Ok(a.apply(x))
     }
     fn scan(&mut self, b: usize, u: &Self::T) -> Result<Self::T> {
-        Ok(self.m.blocks[b].scan.apply(u, &mut self.state.h[b]))
+        Ok(self.m.blocks[b].mixer.apply(u, &mut self.state.h[b]))
     }
     fn silu(&mut self, x: &Self::T) -> Result<Self::T> {
         Ok(Activation::Silu.apply(x))
@@ -352,19 +386,21 @@ impl AcousticModel {
         };
 
         // Infer config from shapes: in_proj.weight [d, n_mels], head.weight [vocab, d],
-        // block0.mlp1.weight [mlp_mult·d, d]; #blocks from block{i}.decay presence.
+        // block0.mlp1.weight [mlp_mult·d, d]; #blocks from block{i}.ln1 presence. The temporal
+        // mixer is the rotor when block0.theta_gen is present, else the diagonal SSM (decay).
         let (ipw, _) = get("in_proj.weight")?;
         let (d, n_mels) = (ipw[0], ipw[1]);
         let (hw, _) = get("head.weight")?;
         let vocab = hw[0];
         let (m1w, _) = get("block0.mlp1.weight")?;
         let mlp_mult = m1w[0] / d;
+        let rotor = st.tensor("block0.theta_gen.weight").is_ok();
         let mut layers = 0usize;
-        while st.tensor(&format!("block{layers}.decay")).is_ok() {
+        while st.tensor(&format!("block{layers}.ln1.weight")).is_ok() {
             layers += 1;
         }
         if layers == 0 {
-            bail!("{path}: no blocks found (block0.decay missing)");
+            bail!("{path}: no blocks found (block0.ln1.weight missing)");
         }
         let cfg = Config {
             n_mels,
@@ -378,11 +414,24 @@ impl AcousticModel {
         let mut blocks = Vec::with_capacity(layers);
         for i in 0..layers {
             let p = format!("block{i}");
-            let (_, decay) = get(&format!("{p}.decay"))?;
+            let mixer = if rotor {
+                // theta_gen.weight is [d/2, d]; bias is implicit zero (linear_no_bias).
+                let (ws, w) = get(&format!("{p}.theta_gen.weight"))?;
+                let theta_gen = Affine {
+                    out_dim: ws[0],
+                    in_dim: ws[1],
+                    w,
+                    b: vec![0.0; ws[0]],
+                };
+                Mixer::Rotor(Rotor { theta_gen })
+            } else {
+                let (_, decay) = get(&format!("{p}.decay"))?;
+                Mixer::Diag(Scan { decay })
+            };
             blocks.push(Block {
                 ln1: norm(&format!("{p}.ln1"))?,
                 ssm_in: affine(&format!("{p}.ssm_in"))?,
-                scan: Scan { decay },
+                mixer,
                 ssm_out: affine(&format!("{p}.ssm_out"))?,
                 ln2: norm(&format!("{p}.ln2"))?,
                 mlp1: affine(&format!("{p}.mlp1"))?,
