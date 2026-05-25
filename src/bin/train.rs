@@ -13,7 +13,8 @@
 
 use candle_core::{CpuStorage, CustomOp1, CustomOp2, Device, Layout, Result, Shape, Tensor};
 use candle_nn::{
-    ops::sigmoid, AdamW, LayerNorm, Linear, Module, Optimizer, ParamsAdamW, VarBuilder, VarMap,
+    ops::{sigmoid, silu},
+    AdamW, LayerNorm, Linear, Module, Optimizer, ParamsAdamW, VarBuilder, VarMap,
 };
 use vocalize::ctc::ctc_loss;
 use vocalize::dataset;
@@ -813,9 +814,10 @@ impl Block {
         })
     }
 
-    /// x: [T, d] → [T, d].
+    /// x: [T, d] → [T, d]. Same primitive composition as `model::Block` (Normalize, Affine,
+    /// Scan, Activation, Residual) — kept identical so `--logit-match` holds.
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        // --- diagonal SSM sub-layer (residual) ---
+        // SSM sub-layer:  x + ssm_out(SiLU(scan(ssm_in(LN x))))
         let u = self.ssm_in.forward(&self.ln1.forward(x)?)?; // [T, d]
         let a = sigmoid(&self.decay)?; // [d]
                                        // Fused scan is a CPU-only custom op; on CUDA fall back to the candle-native
@@ -825,10 +827,8 @@ impl Block {
         } else {
             naive_scan(&a, &u)?
         }; // [T, d]
-        let gated = h_seq.mul(&sigmoid(&h_seq)?)?; // SiLU(h)
-        let x = (x + self.ssm_out.forward(&gated)?)?;
-
-        // --- MLP sub-layer (residual) ---
+        let x = (x + self.ssm_out.forward(&silu(&h_seq)?)?)?;
+        // MLP sub-layer:  x + mlp2(GELU(mlp1(LN x)))
         let m = self
             .mlp2
             .forward(&self.mlp1.forward(&self.ln2.forward(&x)?)?.gelu()?)?;
@@ -849,11 +849,10 @@ impl Block {
             // CPU-only, and a per-timestep candle scan is kernel-launch-bound on GPU.
             chunked_scan(&a, &u, 64)?
         };
-        let gated = h_seq.mul(&sigmoid(&h_seq)?)?; // SiLU
-        let x = (x + self.ssm_out.forward(&gated)?)?;
+        let x = (x + self.ssm_out.forward(&silu(&h_seq)?)?)?; // SSM residual
         let m = self
             .mlp2
-            .forward(&self.mlp1.forward(&self.ln2.forward(&x)?)?.gelu()?)?;
+            .forward(&self.mlp1.forward(&self.ln2.forward(&x)?)?.gelu()?)?; // MLP
         x + m
     }
 }
