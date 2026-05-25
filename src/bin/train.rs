@@ -250,39 +250,41 @@ fn bench_scan(dev: &Device) -> anyhow::Result<()> {
         println!("  {name:>5}: {ms:.3} ms / fwd+bwd");
     }
 
-    // Batched A/B: fused custom-op vs chunked/parallel scan, [B,T,d].
+    // Batched A/B: fused custom-op (rayon over batch) vs chunked/parallel scan, [B,T,d].
     let (bsz, breps) = (8usize, 100usize);
-    let ub = vb.get_with_hints(
-        (bsz, t, d),
-        "ub",
-        candle_nn::Init::Randn {
-            mean: 0.0,
-            stdev: 1.0,
-        },
-    )?;
-    println!("batched scan A/B (B={bsz}, T={t}, d={d}, {breps} reps, fwd+bwd):");
-    for (name, chunked) in [("fused", false), ("chunked", true)] {
-        let run = || -> Result<f32> {
-            let a = sigmoid(&a_logit)?;
-            let h = if chunked {
-                chunked_scan(&a, &ub, 64)?
-            } else {
-                fused_scan(&a, &ub)?
+    for bt in [200usize, 800usize] {
+        let ub = vb.get_with_hints(
+            (bsz, bt, d),
+            &format!("ub{bt}"),
+            candle_nn::Init::Randn {
+                mean: 0.0,
+                stdev: 1.0,
+            },
+        )?;
+        println!("batched scan A/B (B={bsz}, T={bt}, d={d}, {breps} reps, fwd+bwd):");
+        for (name, chunked) in [("fused", false), ("chunked", true)] {
+            let run = || -> Result<f32> {
+                let a = sigmoid(&a_logit)?;
+                let h = if chunked {
+                    chunked_scan(&a, &ub, 64)?
+                } else {
+                    fused_scan(&a, &ub)?
+                };
+                let loss = h.sqr()?.sum_all()?;
+                let grads = loss.backward()?;
+                grads.get(&ub).map(|g| g.sum_all()).transpose()?;
+                loss.to_scalar::<f32>()
             };
-            let loss = h.sqr()?.sum_all()?;
-            let grads = loss.backward()?;
-            grads.get(&ub).map(|g| g.sum_all()).transpose()?;
-            loss.to_scalar::<f32>()
-        };
-        for _ in 0..5 {
-            run()?;
+            for _ in 0..5 {
+                run()?;
+            }
+            let t0 = Instant::now();
+            for _ in 0..breps {
+                run()?;
+            }
+            let ms = t0.elapsed().as_secs_f64() * 1e3 / breps as f64;
+            println!("  {name:>7}: {ms:.3} ms / fwd+bwd");
         }
-        let t0 = Instant::now();
-        for _ in 0..breps {
-            run()?;
-        }
-        let ms = t0.elapsed().as_secs_f64() * 1e3 / breps as f64;
-        println!("  {name:>7}: {ms:.3} ms / fwd+bwd");
     }
     Ok(())
 }

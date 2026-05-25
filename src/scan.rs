@@ -12,6 +12,13 @@
 //! Inference (`model.rs`) already scans in plain Rust; this is the *training*-side
 //! equivalent that candle's autograd can't make cheap.
 //!
+//! The batched loops stay *serial* on purpose. The B sequences are independent, so rayon
+//! over the batch is tempting — but measured (`--bench-scan`, 16 cores) it's ~20 % slower
+//! at T=200 and only ~4 % faster at T=800: the scan is memory-bandwidth-bound (a few flops
+//! per streamed element), so cores contend for the bus and parallelism buys nothing. The
+//! cores are better spent on the compute-bound matmuls, which `gemm` already threads. On
+//! CUDA the parallel form that *does* pay off is the chunked matmul scan (see `bin/train`).
+//!
 //! Layouts are row-major flat: `u`, `h`, `grad_*` are `T·d` (row = timestep), `a` is `d`.
 
 /// Forward scan. `u`: `T·d`, `a`: `d` → `h`: `T·d`.
