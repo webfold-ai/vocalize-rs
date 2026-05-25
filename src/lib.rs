@@ -9,6 +9,7 @@
 //! The acoustic model is a fixed-size recurrent (diagonal SSM) network — O(1) state
 //! per step, the right shape for streaming. Random-initialised today; weights slot in.
 
+pub mod arch;
 pub mod audio;
 pub mod commands;
 pub mod ctc;

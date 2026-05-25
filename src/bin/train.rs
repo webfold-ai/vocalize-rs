@@ -16,6 +16,7 @@ use candle_nn::{
     ops::{sigmoid, silu},
     AdamW, LayerNorm, Linear, Module, Optimizer, ParamsAdamW, VarBuilder, VarMap,
 };
+use vocalize::arch::{self, Backend, Lin, Norm};
 use vocalize::ctc::ctc_loss;
 use vocalize::dataset;
 use vocalize::dsp::MelFrontend;
@@ -814,47 +815,6 @@ impl Block {
         })
     }
 
-    /// x: [T, d] → [T, d]. Same primitive composition as `model::Block` (Normalize, Affine,
-    /// Scan, Activation, Residual) — kept identical so `--logit-match` holds.
-    fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        // SSM sub-layer:  x + ssm_out(SiLU(scan(ssm_in(LN x))))
-        let u = self.ssm_in.forward(&self.ln1.forward(x)?)?; // [T, d]
-        let a = sigmoid(&self.decay)?; // [d]
-                                       // Fused scan is a CPU-only custom op; on CUDA fall back to the candle-native
-                                       // (device-agnostic) scan so the model runs on the GPU.
-        let h_seq = if self.fused && matches!(a.device(), Device::Cpu) {
-            fused_scan(&a, &u)?
-        } else {
-            naive_scan(&a, &u)?
-        }; // [T, d]
-        let x = (x + self.ssm_out.forward(&silu(&h_seq)?)?)?;
-        // MLP sub-layer:  x + mlp2(GELU(mlp1(LN x)))
-        let m = self
-            .mlp2
-            .forward(&self.mlp1.forward(&self.ln2.forward(&x)?)?.gelu()?)?;
-        x + m
-    }
-
-    /// Batched: `x [B,T,d] → [B,T,d]`. The scan does one `[B,d]` op per timestep (all B
-    /// clips at once) instead of per-clip — amortizing op/kernel launches across the batch.
-    /// Causal, so right-padding never corrupts valid (earlier) frames.
-    fn forward_batch(&self, x: &Tensor) -> Result<Tensor> {
-        let u = self.ssm_in.forward(&self.ln1.forward(x)?)?; // [B,T,d]
-        let a = sigmoid(&self.decay)?; // [d]
-        let h_seq = if matches!(a.device(), Device::Cpu) {
-            // CPU: fused batched scan (one custom-op node, tight Rust over B·T).
-            a.contiguous()?.apply_op2(&u.contiguous()?, ScanOp)? // [B,T,d]
-        } else {
-            // CUDA: chunked/parallel scan (big matmuls, O(T/L) carry) — the fused op is
-            // CPU-only, and a per-timestep candle scan is kernel-launch-bound on GPU.
-            chunked_scan(&a, &u, 64)?
-        };
-        let x = (x + self.ssm_out.forward(&silu(&h_seq)?)?)?; // SSM residual
-        let m = self
-            .mlp2
-            .forward(&self.mlp1.forward(&self.ln2.forward(&x)?)?.gelu()?)?; // MLP
-        x + m
-    }
 }
 
 /// logmel → in_proj → N blocks → CTC head.
@@ -879,27 +839,90 @@ impl Model {
         })
     }
 
-    /// x: [T, n_mels] → logits [T, vocab].
+    /// All forms run the single shared architecture (`arch`) via the candle backend; the
+    /// scan routes per-clip vs batched by tensor rank. `forward`/`forward_batch` are the
+    /// same composition — batched just feeds a `[B,T,·]` input.
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        self.head.forward(&self.forward_features(x)?)
+        arch::net_forward(&mut CandleBackend { m: self }, x.clone()).map_err(to_candle)
     }
 
-    /// Pre-head reservoir features: `x [T,n_mels] → h [T,d]` (in_proj + blocks, no head).
+    /// Pre-head features (in_proj + blocks, no head) — the reservoir test reads these.
     fn forward_features(&self, x: &Tensor) -> Result<Tensor> {
-        let mut h = self.in_proj.forward(x)?;
-        for b in &self.blocks {
-            h = b.forward(&h)?;
-        }
+        arch::net_features(&mut CandleBackend { m: self }, x.clone()).map_err(to_candle)
+    }
+
+    /// Batched `[B,T,n_mels] → [B,T,vocab]`.
+    fn forward_batch(&self, x: &Tensor) -> Result<Tensor> {
+        arch::net_forward(&mut CandleBackend { m: self }, x.clone()).map_err(to_candle)
+    }
+}
+
+/// Map an `arch` (anyhow) error back to candle's so `Model`'s methods keep their
+/// `candle_core::Result` signature and callers are unchanged.
+fn to_candle(e: anyhow::Error) -> candle_core::Error {
+    candle_core::Error::Msg(e.to_string())
+}
+
+/// Candle interpreter of the shared architecture: forwards each primitive through the
+/// model's candle modules. Shape-agnostic (`[T,d]` and `[B,T,d]` both work); `scan` routes
+/// fused (CPU) vs chunked (CUDA) and rank-2 vs rank-3 internally, autograd-tracked throughout.
+struct CandleBackend<'a> {
+    m: &'a Model,
+}
+
+impl Backend for CandleBackend<'_> {
+    type T = Tensor;
+    fn layers(&self) -> usize {
+        self.m.blocks.len()
+    }
+    fn in_proj(&mut self, x: &Tensor) -> anyhow::Result<Tensor> {
+        Ok(self.m.in_proj.forward(x)?)
+    }
+    fn head(&mut self, x: &Tensor) -> anyhow::Result<Tensor> {
+        Ok(self.m.head.forward(x)?)
+    }
+    fn norm(&mut self, b: usize, which: Norm, x: &Tensor) -> anyhow::Result<Tensor> {
+        let ln = match which {
+            Norm::Ln1 => &self.m.blocks[b].ln1,
+            Norm::Ln2 => &self.m.blocks[b].ln2,
+        };
+        Ok(ln.forward(x)?)
+    }
+    fn affine(&mut self, b: usize, which: Lin, x: &Tensor) -> anyhow::Result<Tensor> {
+        let bl = &self.m.blocks[b];
+        let a = match which {
+            Lin::SsmIn => &bl.ssm_in,
+            Lin::SsmOut => &bl.ssm_out,
+            Lin::Mlp1 => &bl.mlp1,
+            Lin::Mlp2 => &bl.mlp2,
+        };
+        Ok(a.forward(x)?)
+    }
+    fn scan(&mut self, blk: usize, u: &Tensor) -> anyhow::Result<Tensor> {
+        let block = &self.m.blocks[blk];
+        let a = sigmoid(&block.decay)?;
+        let cpu = matches!(u.device(), Device::Cpu);
+        let h = if u.dims().len() == 3 {
+            // batched: CPU fused custom op, CUDA chunked/parallel scan
+            if cpu { fused_scan(&a, u)? } else { chunked_scan(&a, u, 64)? }
+        } else {
+            // per-clip: fused custom op on CPU (when enabled), else candle-native scan
+            if block.fused && cpu {
+                fused_scan(&a, u)?
+            } else {
+                naive_scan(&a, u)?
+            }
+        };
         Ok(h)
     }
-
-    /// Batched: `x [B,T,n_mels] → logits [B,T,vocab]`.
-    fn forward_batch(&self, x: &Tensor) -> Result<Tensor> {
-        let mut h = self.in_proj.forward(x)?;
-        for b in &self.blocks {
-            h = b.forward_batch(&h)?;
-        }
-        self.head.forward(&h)
+    fn silu(&mut self, x: &Tensor) -> anyhow::Result<Tensor> {
+        Ok(silu(x)?)
+    }
+    fn gelu(&mut self, x: &Tensor) -> anyhow::Result<Tensor> {
+        Ok(x.gelu()?)
+    }
+    fn add(&mut self, a: &Tensor, b: &Tensor) -> anyhow::Result<Tensor> {
+        Ok((a + b)?)
     }
 }
 

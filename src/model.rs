@@ -18,6 +18,7 @@
 //! Math is matched to candle exactly (Linear `[out,in]`, biased LayerNorm eps=1e-5,
 //! tanh-approx GELU, SiLU) and verified by `bin/train --logit-match`.
 
+use crate::arch::{self, Backend, Lin, Norm};
 use anyhow::{bail, Context, Result};
 use safetensors::{Dtype, SafeTensors};
 
@@ -226,17 +227,55 @@ impl Block {
             mlp2: Affine::random(cfg.mlp_mult * d, d, rng),
         }
     }
+}
 
-    /// `x [T][d] → [T][d]`, threading the SSM state `h [d]` across calls. Each line is one
-    /// primitive; the block is their composition. Batch use is this with a fresh zero state.
-    fn forward_seq(&self, x: &[Vec<f32>], h: &mut [f32]) -> Vec<Vec<f32>> {
-        // SSM sub-layer:  x + ssm_out(SiLU(scan(ssm_in(LN x))))
-        let u = self.ssm_in.apply(&self.ln1.apply(x));
-        let gated = Activation::Silu.apply(&self.scan.apply(&u, h));
-        let mid = residual(x, &self.ssm_out.apply(&gated));
-        // MLP sub-layer:  mid + mlp2(GELU(mlp1(LN mid)))
-        let hidden = Activation::Gelu.apply(&self.mlp1.apply(&self.ln2.apply(&mid)));
-        residual(&mid, &self.mlp2.apply(&hidden))
+/// Pure-Rust interpreter of [`arch::net_forward`]: borrows a model's weights and a mutable
+/// streaming state, supplies each primitive over `Vec<Vec<f32>>`. The `scan` threads the
+/// per-block SSM state, so carrying it across `step` calls == one batch forward.
+struct F32Backend<'a> {
+    m: &'a AcousticModel,
+    state: &'a mut StreamState,
+}
+
+impl Backend for F32Backend<'_> {
+    type T = Vec<Vec<f32>>;
+    fn layers(&self) -> usize {
+        self.m.blocks.len()
+    }
+    fn in_proj(&mut self, x: &Self::T) -> Result<Self::T> {
+        Ok(self.m.in_proj.apply(x))
+    }
+    fn head(&mut self, x: &Self::T) -> Result<Self::T> {
+        Ok(self.m.head.apply(x))
+    }
+    fn norm(&mut self, b: usize, which: Norm, x: &Self::T) -> Result<Self::T> {
+        let n = match which {
+            Norm::Ln1 => &self.m.blocks[b].ln1,
+            Norm::Ln2 => &self.m.blocks[b].ln2,
+        };
+        Ok(n.apply(x))
+    }
+    fn affine(&mut self, b: usize, which: Lin, x: &Self::T) -> Result<Self::T> {
+        let bl = &self.m.blocks[b];
+        let a = match which {
+            Lin::SsmIn => &bl.ssm_in,
+            Lin::SsmOut => &bl.ssm_out,
+            Lin::Mlp1 => &bl.mlp1,
+            Lin::Mlp2 => &bl.mlp2,
+        };
+        Ok(a.apply(x))
+    }
+    fn scan(&mut self, b: usize, u: &Self::T) -> Result<Self::T> {
+        Ok(self.m.blocks[b].scan.apply(u, &mut self.state.h[b]))
+    }
+    fn silu(&mut self, x: &Self::T) -> Result<Self::T> {
+        Ok(Activation::Silu.apply(x))
+    }
+    fn gelu(&mut self, x: &Self::T) -> Result<Self::T> {
+        Ok(Activation::Gelu.apply(x))
+    }
+    fn add(&mut self, a: &Self::T, b: &Self::T) -> Result<Self::T> {
+        Ok(residual(a, b))
     }
 }
 
@@ -369,13 +408,10 @@ impl AcousticModel {
     /// Streaming step: process `frames` (`T × n_mels`) → logits (`T × VOCAB`), threading
     /// the per-block SSM state in `state`. Carrying `state` across calls is **identical**
     /// to one `forward` over the concatenation — the model is fully causal (no lookahead).
-    /// The whole pipeline is one primitive composition: in_proj → blocks → head.
+    /// Runs the single shared architecture ([`arch::net_forward`]) via the f32 backend.
     pub fn step(&self, frames: &[Vec<f32>], state: &mut StreamState) -> Vec<Vec<f32>> {
-        let mut x = self.in_proj.apply(frames);
-        for (bi, block) in self.blocks.iter().enumerate() {
-            x = block.forward_seq(&x, &mut state.h[bi]);
-        }
-        self.head.apply(&x)
+        let mut b = F32Backend { m: self, state };
+        arch::net_forward(&mut b, frames.to_vec()).expect("f32 backend is infallible")
     }
 
     /// Batch forward over the whole sequence (fresh state). `frames T×n_mels → T×VOCAB`.
