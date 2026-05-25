@@ -267,6 +267,15 @@ struct Block {
     fused: bool,
 }
 
+/// A Linear whose weight+bias start at **zero**. Used for the residual-branch output
+/// projections so each block begins as identity (x + 0) — the network starts near the
+/// uniform-logit baseline instead of over-confident-wrong, which converges faster/stabler.
+fn zero_linear(in_d: usize, out_d: usize, vb: VarBuilder) -> Result<Linear> {
+    let w = vb.get_with_hints((out_d, in_d), "weight", candle_nn::Init::Const(0.0))?;
+    let b = vb.get_with_hints(out_d, "bias", candle_nn::Init::Const(0.0))?;
+    Ok(Linear::new(w, Some(b)))
+}
+
 impl Block {
     fn new(cfg: &Config, vb: VarBuilder) -> Result<Self> {
         let d = cfg.d;
@@ -274,10 +283,10 @@ impl Block {
             ln1: candle_nn::layer_norm(d, 1e-5, vb.pp("ln1"))?,
             ssm_in: candle_nn::linear(d, d, vb.pp("ssm_in"))?,
             decay: vb.get_with_hints(d, "decay", candle_nn::Init::Const(0.0))?,
-            ssm_out: candle_nn::linear(d, d, vb.pp("ssm_out"))?,
+            ssm_out: zero_linear(d, d, vb.pp("ssm_out"))?, // residual branch → identity at init
             ln2: candle_nn::layer_norm(d, 1e-5, vb.pp("ln2"))?,
             mlp1: candle_nn::linear(d, cfg.mlp_mult * d, vb.pp("mlp1"))?,
-            mlp2: candle_nn::linear(cfg.mlp_mult * d, d, vb.pp("mlp2"))?,
+            mlp2: zero_linear(cfg.mlp_mult * d, d, vb.pp("mlp2"))?, // residual branch → identity
             fused: cfg.fused_scan,
         })
     }
@@ -574,7 +583,10 @@ fn main() -> anyhow::Result<()> {
                 idx.swap(i, (rng as usize) % (i + 1));
             }
         };
-        println!("  specaug={specaug}, device={dev:?}");
+        // LR schedule: linear warmup (~5% of steps, ≤2000) then cosine decay to ~0.
+        let total_steps = (epochs * batches.len()).max(1);
+        let warmup = (total_steps / 20).clamp(1, 2000);
+        println!("  specaug={specaug}, device={dev:?}, warmup={warmup}/{total_steps} steps, cosine decay");
         let t0 = std::time::Instant::now();
         let mut steps_done = 0usize;
         let mut aug_rng = 0x9E37_79B9_7F4A_7C15u64;
@@ -623,6 +635,15 @@ fn main() -> anyhow::Result<()> {
                             target: train_set[ci].1.clone(),
                         })?)?;
                 }
+                // LR: linear warmup then cosine decay.
+                let g = steps_done as f64;
+                let lr_t = if g < warmup as f64 {
+                    lr * (g + 1.0) / warmup as f64
+                } else {
+                    let p = (g - warmup as f64) / (total_steps - warmup).max(1) as f64;
+                    lr * 0.5 * (1.0 + (std::f64::consts::PI * p).cos())
+                };
+                opt.set_learning_rate(lr_t);
                 opt.backward_step(&loss)?;
                 epoch_loss += loss.to_scalar::<f32>()? / chunk.len() as f32;
                 nb += 1;
