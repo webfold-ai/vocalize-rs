@@ -68,42 +68,41 @@ pub fn load_manifest(path: &str) -> Result<Vec<(String, String)>> {
 /// Load every clip in a manifest into log-mel frames + labels through `fe`.
 /// Skips (with a warning) clips that fail to load, are empty, or are too short to
 /// emit their label sequence under CTC (need `T ≥ labels + repeats`).
+/// Load + featurize a manifest into examples. Decode + log-mel is per-clip independent, so
+/// it runs **in parallel across cores** (rayon): the load is CPU-bound FLAC-decode + FFT
+/// regardless of CUDA (there is no GPU FLAC decoder, and decode dominates the FFT), so this
+/// is the right speedup in both GPU and CPU-only environments. `logmel` builds its own FFT
+/// planner per call, so the shared `&MelFrontend` is used safely across threads, and
+/// `par_iter().collect()` preserves manifest order (deterministic result).
 pub fn load_examples(manifest: &str, fe: &MelFrontend) -> Result<Vec<Example>> {
-    let mut examples = Vec::new();
-    for (wav, raw) in load_manifest(manifest)? {
-        let signal = match read_audio_16k_mono(&wav) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("  skip {wav}: {e}");
-                continue;
+    use rayon::prelude::*;
+    let entries = load_manifest(manifest)?;
+    let examples: Vec<Example> = entries
+        .par_iter()
+        .filter_map(|(wav, raw)| {
+            let signal = match read_audio_16k_mono(wav) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("  skip {wav}: {e}");
+                    return None;
+                }
+            };
+            let frames = fe.logmel(&signal);
+            let labels = text_to_labels(raw);
+            // CTC needs ≥ one frame per label, plus a blank between adjacent repeats.
+            let repeats = labels.windows(2).filter(|w| w[0] == w[1]).count();
+            let min_frames = labels.len() + repeats;
+            if frames.is_empty() || labels.is_empty() || frames.len() < min_frames {
+                return None;
             }
-        };
-        let frames = fe.logmel(&signal);
-        let text = normalize_text(&raw);
-        let labels = text_to_labels(&raw);
-        // CTC alignment needs at least one frame per label, plus a blank between any
-        // adjacent repeated labels.
-        let repeats = labels.windows(2).filter(|w| w[0] == w[1]).count();
-        let min_frames = labels.len() + repeats;
-        if frames.is_empty() || labels.is_empty() {
-            eprintln!("  skip {wav}: empty frames or labels");
-            continue;
-        }
-        if frames.len() < min_frames {
-            eprintln!(
-                "  skip {wav}: {} frames < {min_frames} needed for {} labels",
-                frames.len(),
-                labels.len()
-            );
-            continue;
-        }
-        examples.push(Example {
-            frames,
-            labels,
-            text,
-            source: wav,
-        });
-    }
+            Some(Example {
+                frames,
+                labels,
+                text: normalize_text(raw),
+                source: wav.clone(),
+            })
+        })
+        .collect();
     Ok(examples)
 }
 
