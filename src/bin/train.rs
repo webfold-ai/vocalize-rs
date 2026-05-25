@@ -727,7 +727,7 @@ fn reservoir(dev: &Device, args: &[String]) -> anyhow::Result<()> {
         } else {
             // Synthetic 3-clip overfit sanity check (no held-out set).
             let mut s = 0xC0FFEE_1234u64;
-            let mut rnd = |s: &mut u64| {
+            let rnd = |s: &mut u64| {
                 *s ^= *s << 13;
                 *s ^= *s >> 7;
                 *s ^= *s << 17;
@@ -964,6 +964,11 @@ fn main() -> anyhow::Result<()> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(1);
     let batch: usize = arg_val("--batch").and_then(|s| s.parse().ok()).unwrap_or(8);
+    // Drop clips longer than this many frames (bounds peak GPU memory: the longest-bucket
+    // batch drives it, and the chunked scan's intermediates grow with T).
+    let max_frames: usize = arg_val("--max-frames")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(usize::MAX);
     let save_path = arg_val("--save");
     let eval_manifest = arg_val("--eval");
 
@@ -1021,6 +1026,11 @@ fn main() -> anyhow::Result<()> {
         let mut exs = dataset::load_examples(m, &fe)?;
         if exs.is_empty() {
             anyhow::bail!("no usable examples in {m}");
+        }
+        if max_frames != usize::MAX {
+            let before = exs.len();
+            exs.retain(|e| e.frames.len() <= max_frames);
+            println!("  kept {}/{before} clips ≤ {max_frames} frames", exs.len());
         }
         let frames: usize = exs.iter().map(|e| e.frames.len()).sum();
         println!(
