@@ -219,7 +219,10 @@ fn chunked_cumsum(x: &Tensor, l: usize) -> Result<Tensor> {
     }
     let tri_incl = Tensor::from_vec(incl, (1, 1, l, l), dev)?.to_dtype(dt)?;
     let within = tri_incl.broadcast_matmul(&xc)?; // [B,nc,L,P]
-    let totals = within.narrow(2, l - 1, 1)?.squeeze(2)?; // per-chunk sum (last row) [B,nc,P]
+    // per-chunk sum (last row of inclusive cumsum); .contiguous() — narrow/squeeze is a view
+    // and cuBLAS matmul rejects non-contiguous operands (CPU matmul tolerates it, so the unit
+    // test passed but the GPU run errored).
+    let totals = within.narrow(2, l - 1, 1)?.squeeze(2)?.contiguous()?; // [B,nc,P]
     // exclusive prefix of chunk totals: tri_excl[c,c']=1 for c'<c
     let mut excl = vec![0f32; nc * nc];
     for c in 0..nc {
@@ -227,8 +230,11 @@ fn chunked_cumsum(x: &Tensor, l: usize) -> Result<Tensor> {
             excl[c * nc + cp] = 1.0;
         }
     }
-    let tri_excl = Tensor::from_vec(excl, (1, nc, nc), dev)?.to_dtype(dt)?;
-    let offsets = tri_excl.broadcast_matmul(&totals)?; // [B,nc,P]
+    let tri_excl = Tensor::from_vec(excl, (nc, nc), dev)?
+        .to_dtype(dt)?
+        .broadcast_as((b, nc, nc))?
+        .contiguous()?; // [B,nc,nc], explicit so both matmul operands are contiguous
+    let offsets = tri_excl.matmul(&totals)?; // [B,nc,nc]·[B,nc,P] = [B,nc,P]
     let out = within
         .broadcast_add(&offsets.unsqueeze(2)?)? // add chunk offset across L
         .reshape((b, tp, p))?;
