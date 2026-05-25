@@ -763,7 +763,7 @@ fn reservoir(dev: &Device, args: &[String]) -> anyhow::Result<()> {
 
     let (train, eval): (Vec<(Vec<Vec<f32>>, Vec<usize>)>, Vec<(Vec<Vec<f32>>, String)>) =
         if let Some(m) = &manifest {
-            let mut exs = dataset::load_examples(m, &fe)?;
+            let mut exs = dataset::load_examples_cached(m, &fe)?;
             if exs.is_empty() {
                 anyhow::bail!("no usable examples in {m}");
             }
@@ -776,7 +776,7 @@ fn reservoir(dev: &Device, args: &[String]) -> anyhow::Result<()> {
                 .collect::<anyhow::Result<_>>()?;
             let eval = match &eval_manifest {
                 Some(em) => {
-                    let mut ev = dataset::load_examples(em, &fe)?;
+                    let mut ev = dataset::load_examples_cached(em, &fe)?;
                     dataset::apply_cmvn(&mut ev, &mean, &inv);
                     println!("  {} held-out eval clips", ev.len());
                     ev.iter()
@@ -1116,7 +1116,7 @@ fn main() -> anyhow::Result<()> {
     // smoke batch. Each entry is (logmel tensor [T,n_mels], CTC label ids).
     let train_set: Vec<(Tensor, Vec<usize>, String)> = if let Some(m) = &manifest {
         println!("\ndata: manifest {m} ({} mels, cmvn={use_cmvn})", fe.n_mels);
-        let mut exs = dataset::load_examples(m, &fe)?;
+        let mut exs = dataset::load_examples_cached(m, &fe)?;
         if exs.is_empty() {
             anyhow::bail!("no usable examples in {m}");
         }
@@ -1177,7 +1177,7 @@ fn main() -> anyhow::Result<()> {
         // ---- Corpus training: minibatched SGD over epochs, shuffled each epoch ----
         let eval_set: Vec<(Tensor, Vec<usize>, String)> = match &eval_manifest {
             Some(m) => {
-                let mut exs = dataset::load_examples(m, &fe)?;
+                let mut exs = dataset::load_examples_cached(m, &fe)?;
                 if let Some((mean, inv)) = &cmvn {
                     dataset::apply_cmvn(&mut exs, mean, inv); // same stats as train
                 }

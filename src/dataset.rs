@@ -12,6 +12,7 @@ use crate::audio::read_audio_16k_mono;
 use crate::decode::char_to_idx;
 use crate::dsp::MelFrontend;
 use anyhow::{Context, Result};
+use std::io::{Read, Write};
 use std::path::Path;
 
 /// One training example: log-mel frames `T x n_mels` and CTC labels (ids in `1..VOCAB`).
@@ -106,6 +107,115 @@ pub fn load_examples(manifest: &str, fe: &MelFrontend) -> Result<Vec<Example>> {
     Ok(examples)
 }
 
+// ── Feature cache ──────────────────────────────────────────────────────────
+// Decode+mel is the dominant one-time cost; cache the (pre-CMVN) features to disk keyed by
+// the manifest content + frontend, so reruns skip decode entirely (load in seconds). The
+// max-frames filter and CMVN are applied per-run by the trainer, so the cache is reusable.
+
+const FEAT_CACHE_MAGIC: u32 = 0x564F_4341; // "VOCA"
+const FEAT_CACHE_VERSION: u32 = 1; // bump when logmel/feature computation changes → invalidate
+
+fn feat_cache_path(manifest: &str, fe: &MelFrontend) -> std::path::PathBuf {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::fs::read(manifest).unwrap_or_default().hash(&mut h);
+    fe.n_mels.hash(&mut h);
+    FEAT_CACHE_VERSION.hash(&mut h);
+    std::env::temp_dir().join(format!("vocalize_feat_{:016x}.bin", h.finish()))
+}
+
+fn rd_u32(r: &mut dyn Read) -> std::io::Result<u32> {
+    let mut b = [0u8; 4];
+    r.read_exact(&mut b)?;
+    Ok(u32::from_le_bytes(b))
+}
+
+fn write_feat_cache(path: &Path, exs: &[Example]) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    {
+        let mut w = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
+        w.write_all(&FEAT_CACHE_MAGIC.to_le_bytes())?;
+        w.write_all(&FEAT_CACHE_VERSION.to_le_bytes())?;
+        w.write_all(&(exs.len() as u64).to_le_bytes())?;
+        for e in exs {
+            for s in [e.source.as_bytes(), e.text.as_bytes()] {
+                w.write_all(&(s.len() as u32).to_le_bytes())?;
+                w.write_all(s)?;
+            }
+            w.write_all(&(e.labels.len() as u32).to_le_bytes())?;
+            for &l in &e.labels {
+                w.write_all(&(l as u32).to_le_bytes())?;
+            }
+            let dim = e.frames.first().map(|f| f.len()).unwrap_or(0);
+            w.write_all(&(e.frames.len() as u32).to_le_bytes())?;
+            w.write_all(&(dim as u32).to_le_bytes())?;
+            // flat f32 block (one write per frame keeps it simple; BufWriter coalesces)
+            for f in &e.frames {
+                let bytes: Vec<u8> = f.iter().flat_map(|x| x.to_le_bytes()).collect();
+                w.write_all(&bytes)?;
+            }
+        }
+        w.flush()?;
+    }
+    std::fs::rename(&tmp, path) // atomic: no partial cache on crash
+}
+
+fn read_feat_cache(path: &Path) -> std::io::Result<Vec<Example>> {
+    let mut r = std::io::BufReader::new(std::fs::File::open(path)?);
+    let bad = |m: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, m.to_string());
+    if rd_u32(&mut r)? != FEAT_CACHE_MAGIC {
+        return Err(bad("bad magic"));
+    }
+    if rd_u32(&mut r)? != FEAT_CACHE_VERSION {
+        return Err(bad("stale cache version"));
+    }
+    let mut cb = [0u8; 8];
+    r.read_exact(&mut cb)?;
+    let count = u64::from_le_bytes(cb) as usize;
+    let mut exs = Vec::with_capacity(count);
+    let read_str = |r: &mut dyn Read| -> std::io::Result<String> {
+        let n = rd_u32(r)? as usize;
+        let mut b = vec![0u8; n];
+        r.read_exact(&mut b)?;
+        Ok(String::from_utf8_lossy(&b).into_owned())
+    };
+    for _ in 0..count {
+        let source = read_str(&mut r)?;
+        let text = read_str(&mut r)?;
+        let nl = rd_u32(&mut r)? as usize;
+        let mut labels = Vec::with_capacity(nl);
+        for _ in 0..nl {
+            labels.push(rd_u32(&mut r)? as usize);
+        }
+        let (nf, dim) = (rd_u32(&mut r)? as usize, rd_u32(&mut r)? as usize);
+        let mut buf = vec![0u8; nf * dim * 4];
+        r.read_exact(&mut buf)?; // bulk read the frame block
+        let frames = buf
+            .chunks_exact(dim * 4)
+            .map(|row| row.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
+            .collect();
+        exs.push(Example { frames, labels, text, source });
+    }
+    Ok(exs)
+}
+
+/// [`load_examples`] with an on-disk feature cache: first run decodes + featurizes (parallel)
+/// and caches; every rerun reloads in seconds. Falls back to recompute on any cache miss
+/// (absent / stale version / corrupt).
+pub fn load_examples_cached(manifest: &str, fe: &MelFrontend) -> Result<Vec<Example>> {
+    let path = feat_cache_path(manifest, fe);
+    if let Ok(exs) = read_feat_cache(&path) {
+        eprintln!("  features: {} clips from cache {}", exs.len(), path.display());
+        return Ok(exs);
+    }
+    let exs = load_examples(manifest, fe)?;
+    match write_feat_cache(&path, &exs) {
+        Ok(()) => eprintln!("  features: cached {} clips → {}", exs.len(), path.display()),
+        Err(e) => eprintln!("  features: cache write failed ({e}) — will recompute next run"),
+    }
+    Ok(exs)
+}
+
 /// Global per-channel CMVN stats over every frame in `examples`: `(mean, inv_std)`.
 pub fn compute_cmvn(examples: &[Example], n_mels: usize) -> (Vec<f32>, Vec<f32>) {
     let (mut sum, mut sq) = (vec![0f64; n_mels], vec![0f64; n_mels]);
@@ -186,5 +296,32 @@ mod tests {
             .filter_map(|&i| crate::decode::idx_to_char(i))
             .collect();
         assert_eq!(back, "a cat's hat");
+    }
+
+    #[test]
+    fn feature_cache_round_trips() {
+        let exs = vec![
+            Example {
+                frames: vec![vec![0.1, -0.2, 3.0], vec![1.5, 0.0, -1.0]],
+                labels: vec![1, 5, 5],
+                text: "ab".into(),
+                source: "x.flac".into(),
+            },
+            Example {
+                frames: vec![vec![0.0; 3]],
+                labels: vec![2],
+                text: "c".into(),
+                source: "y.wav".into(),
+            },
+        ];
+        let path =
+            std::env::temp_dir().join(format!("vocalize_feat_test_{}.bin", std::process::id()));
+        write_feat_cache(&path, &exs).unwrap();
+        let back = read_feat_cache(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(back.len(), exs.len());
+        for (a, b) in exs.iter().zip(&back) {
+            assert_eq!((&a.source, &a.text, &a.labels, &a.frames), (&b.source, &b.text, &b.labels, &b.frames));
+        }
     }
 }
