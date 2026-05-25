@@ -1,13 +1,21 @@
 //! Streaming acoustic model — **inference** side, pure Rust, candle-free.
 //!
-//! Mirrors the config-S architecture the candle trainer (`bin/train`) optimizes, so a
-//! trained safetensors checkpoint drops straight in via [`AcousticModel::load_weights`]:
-//!   logmel → in_proj → N×[ LN → diagonal-SSM → SiLU → out_proj (+res)
-//!                          LN → MLP(4×, GELU) (+res) ] → CTC head
-//! The diagonal SSM keeps O(1) state per step (`h_t = a⊙h_{t-1} + (1−a)⊙u_t`,
-//! `a = σ(decay)`), so the same forward streams frame-synchronously.
+//! The model is one composition of a small primitive set — every layer is one of these,
+//! and nothing else:
+//!   • `Affine`     `y = xWᵀ + b`                       (Linear)
+//!   • `Normalize`  `y = (x−μ)/σ · w + b`               (LayerNorm — a B/U ratio)
+//!   • `Scan`       `h_t = a⊙h_{t-1} + (1−a)⊙u_t`       (diagonal SSM, O(1) state, a=σ(decay))
+//!   • `Activation` pointwise SiLU / GELU
+//!   • `Residual`   `x + f(x)`
 //!
-//! Math is matched to candle exactly (Linear `[out,in]`, biased LayerNorm with eps=1e-5,
+//! A block is just their composition, twice (pre-norm + residual each):
+//!   ssm:  x + Affine(SiLU(Scan(Affine(Normalize x))))
+//!   mlp:  x + Affine(GELU(Affine(Normalize x)))
+//! and the whole net is  logmel → Affine → N×block → Affine(head).
+//!
+//! This mirrors the config-S architecture the candle trainer (`bin/train`) optimizes, so a
+//! trained safetensors checkpoint drops straight in via [`AcousticModel::load_weights`].
+//! Math is matched to candle exactly (Linear `[out,in]`, biased LayerNorm eps=1e-5,
 //! tanh-approx GELU, SiLU) and verified by `bin/train --logit-match`.
 
 use anyhow::{bail, Context, Result};
@@ -26,7 +34,7 @@ fn idx_to_char(i: usize) -> Option<char> {
     }
 }
 
-// --- activations (matched to candle) ---
+// --- pointwise scalar kernels (matched to candle) ---
 fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
@@ -57,14 +65,19 @@ impl Lcg {
     }
 }
 
-/// `y = x·Wᵀ + b`, with `w` stored row-major `[out_dim][in_dim]` — candle's layout.
-struct Linear {
+// ═══════════════════════════════════════════════════════════════════════════
+// PRIMITIVES — the model is a composition of exactly these.
+// Each is a sequence map `[T][·] → [T][·]` (the `Scan` also threads its state).
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// **Affine** `y = x·Wᵀ + b`, with `w` row-major `[out_dim][in_dim]` — candle's layout.
+struct Affine {
     w: Vec<f32>,
     b: Vec<f32>,
     in_dim: usize,
     out_dim: usize,
 }
-impl Linear {
+impl Affine {
     fn random(in_dim: usize, out_dim: usize, rng: &mut Lcg) -> Self {
         let scale = (2.0 / in_dim as f32).sqrt(); // He-ish
         Self {
@@ -74,7 +87,7 @@ impl Linear {
             out_dim,
         }
     }
-    fn forward(&self, x: &[f32], out: &mut [f32]) {
+    fn frame(&self, x: &[f32], out: &mut [f32]) {
         for o in 0..self.out_dim {
             let row = &self.w[o * self.in_dim..(o + 1) * self.in_dim];
             let mut acc = self.b[o];
@@ -84,27 +97,89 @@ impl Linear {
             out[o] = acc;
         }
     }
+    fn apply(&self, seq: &[Vec<f32>]) -> Vec<Vec<f32>> {
+        seq.iter()
+            .map(|x| {
+                let mut o = vec![0.0f32; self.out_dim];
+                self.frame(x, &mut o);
+                o
+            })
+            .collect()
+    }
 }
 
-/// LayerNorm over the feature dim: `(x−μ)/√(σ²+eps)·w + b`, biased variance (÷d).
-struct LayerNorm {
+/// **Normalize** (LayerNorm over the feature dim): `(x−μ)/√(σ²+eps)·w + b`, biased var (÷d).
+struct Normalize {
     w: Vec<f32>,
     b: Vec<f32>,
     eps: f32,
 }
-impl LayerNorm {
-    fn forward(&self, x: &[f32], out: &mut [f32]) {
-        let d = x.len();
-        let mean = x.iter().sum::<f32>() / d as f32;
-        let var = x.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / d as f32;
-        let inv = 1.0 / (var + self.eps).sqrt();
-        for j in 0..d {
-            out[j] = (x[j] - mean) * inv * self.w[j] + self.b[j];
+impl Normalize {
+    fn unit(d: usize) -> Self {
+        Normalize {
+            w: vec![1.0; d],
+            b: vec![0.0; d],
+            eps: 1e-5,
         }
+    }
+    fn apply(&self, seq: &[Vec<f32>]) -> Vec<Vec<f32>> {
+        seq.iter()
+            .map(|x| {
+                let d = x.len();
+                let mean = x.iter().sum::<f32>() / d as f32;
+                let var = x.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / d as f32;
+                let inv = 1.0 / (var + self.eps).sqrt();
+                (0..d).map(|j| (x[j] - mean) * inv * self.w[j] + self.b[j]).collect()
+            })
+            .collect()
     }
 }
 
-/// Model size. Config-S: d=192, 6 layers, MLP 4×, ≈2.24 M params.
+/// **Scan** — diagonal SSM recurrence `h_t = a⊙h_{t-1} + (1−a)⊙u_t`, `a = σ(decay)`.
+/// O(1) state per step; `h` is threaded across calls so streaming == one batch forward.
+struct Scan {
+    decay: Vec<f32>,
+}
+impl Scan {
+    fn apply(&self, u: &[Vec<f32>], h: &mut [f32]) -> Vec<Vec<f32>> {
+        let d = self.decay.len();
+        let a: Vec<f32> = self.decay.iter().map(|&v| sigmoid(v)).collect();
+        u.iter()
+            .map(|u_t| {
+                for j in 0..d {
+                    h[j] = a[j] * h[j] + (1.0 - a[j]) * u_t[j];
+                }
+                h.to_vec()
+            })
+            .collect()
+    }
+}
+
+/// **Activation** — pointwise nonlinearity.
+#[derive(Clone, Copy)]
+enum Activation {
+    Silu,
+    Gelu,
+}
+impl Activation {
+    fn apply(self, seq: &[Vec<f32>]) -> Vec<Vec<f32>> {
+        let f = match self {
+            Activation::Silu => silu,
+            Activation::Gelu => gelu,
+        };
+        seq.iter().map(|row| row.iter().map(|&v| f(v)).collect()).collect()
+    }
+}
+
+/// **Residual** — `a + b` elementwise over the sequence.
+fn residual(a: &[Vec<f32>], b: &[Vec<f32>]) -> Vec<Vec<f32>> {
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| x.iter().zip(y).map(|(p, q)| p + q).collect())
+        .collect()
+}
+
+/// Model size. Config-S: d=192, 6 layers, MLP 4×.
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
     pub n_mels: usize,
@@ -125,81 +200,43 @@ impl Config {
     }
 }
 
-/// One Conformer-flavored block: causal diagonal-SSM sub-layer + MLP, each pre-normed
-/// with a residual. Identical structure to the candle trainer's `Block`.
+/// One Conformer-flavored block: a diagonal-SSM sub-layer and an MLP sub-layer, each
+/// pre-normed with a residual — i.e. two `Residual ∘ (primitive composition)` stages.
+/// Identical structure to the candle trainer's `Block`.
 struct Block {
-    ln1: LayerNorm,
-    ssm_in: Linear,
-    decay: Vec<f32>, // [d] decay logits; a = sigmoid(decay)
-    ssm_out: Linear,
-    ln2: LayerNorm,
-    mlp1: Linear,
-    mlp2: Linear,
-    d: usize,
+    ln1: Normalize,
+    ssm_in: Affine,
+    scan: Scan,
+    ssm_out: Affine,
+    ln2: Normalize,
+    mlp1: Affine,
+    mlp2: Affine,
 }
 
 impl Block {
     fn random(cfg: &Config, rng: &mut Lcg) -> Self {
         let d = cfg.d;
         Self {
-            ln1: LayerNorm {
-                w: vec![1.0; d],
-                b: vec![0.0; d],
-                eps: 1e-5,
-            },
-            ssm_in: Linear::random(d, d, rng),
-            decay: rng.fill(d, 1.0),
-            ssm_out: Linear::random(d, d, rng),
-            ln2: LayerNorm {
-                w: vec![1.0; d],
-                b: vec![0.0; d],
-                eps: 1e-5,
-            },
-            mlp1: Linear::random(d, cfg.mlp_mult * d, rng),
-            mlp2: Linear::random(cfg.mlp_mult * d, d, rng),
-            d,
+            ln1: Normalize::unit(d),
+            ssm_in: Affine::random(d, d, rng),
+            scan: Scan { decay: rng.fill(d, 1.0) },
+            ssm_out: Affine::random(d, d, rng),
+            ln2: Normalize::unit(d),
+            mlp1: Affine::random(d, cfg.mlp_mult * d, rng),
+            mlp2: Affine::random(cfg.mlp_mult * d, d, rng),
         }
     }
 
-    /// Streaming block step: `x [T][d] → [T][d]`, threading the SSM state `h [d]` across
-    /// calls. Batch use is just this with a fresh zero state (see `AcousticModel::forward`).
+    /// `x [T][d] → [T][d]`, threading the SSM state `h [d]` across calls. Each line is one
+    /// primitive; the block is their composition. Batch use is this with a fresh zero state.
     fn forward_seq(&self, x: &[Vec<f32>], h: &mut [f32]) -> Vec<Vec<f32>> {
-        let t = x.len();
-        let d = self.d;
-        let a: Vec<f32> = self.decay.iter().map(|&v| sigmoid(v)).collect();
-
-        // SSM sub-layer: LN → ssm_in → scan → SiLU → ssm_out → residual.
-        let mut normed = vec![0.0f32; d];
-        let mut u = vec![0.0f32; d];
-        let mut gated = vec![0.0f32; d];
-        let mut so = vec![0.0f32; d];
-        let mut mid: Vec<Vec<f32>> = Vec::with_capacity(t);
-        for frame in x {
-            self.ln1.forward(frame, &mut normed);
-            self.ssm_in.forward(&normed, &mut u);
-            for j in 0..d {
-                h[j] = a[j] * h[j] + (1.0 - a[j]) * u[j]; // O(1) state
-                gated[j] = silu(h[j]);
-            }
-            self.ssm_out.forward(&gated, &mut so);
-            mid.push((0..d).map(|j| frame[j] + so[j]).collect());
-        }
-
-        // MLP sub-layer: LN → mlp1 → GELU → mlp2 → residual.
-        let mut n2 = vec![0.0f32; d];
-        let mut m1 = vec![0.0f32; self.mlp1.out_dim];
-        let mut m2 = vec![0.0f32; d];
-        let mut out = Vec::with_capacity(t);
-        for row in &mid {
-            self.ln2.forward(row, &mut n2);
-            self.mlp1.forward(&n2, &mut m1);
-            for v in m1.iter_mut() {
-                *v = gelu(*v);
-            }
-            self.mlp2.forward(&m1, &mut m2);
-            out.push((0..d).map(|j| row[j] + m2[j]).collect());
-        }
-        out
+        // SSM sub-layer:  x + ssm_out(SiLU(scan(ssm_in(LN x))))
+        let u = self.ssm_in.apply(&self.ln1.apply(x));
+        let gated = Activation::Silu.apply(&self.scan.apply(&u, h));
+        let mid = residual(x, &self.ssm_out.apply(&gated));
+        // MLP sub-layer:  mid + mlp2(GELU(mlp1(LN mid)))
+        let hidden = Activation::Gelu.apply(&self.mlp1.apply(&self.ln2.apply(&mid)));
+        residual(&mid, &self.mlp2.apply(&hidden))
     }
 }
 
@@ -212,9 +249,9 @@ pub struct StreamState {
 
 /// logmel → in_proj → N blocks → CTC head. Pure Rust; candle-free at inference.
 pub struct AcousticModel {
-    in_proj: Linear,
+    in_proj: Affine,
     blocks: Vec<Block>,
-    head: Linear,
+    head: Affine,
     cfg: Config,
 }
 
@@ -222,11 +259,11 @@ impl AcousticModel {
     /// Random-initialised model of the given config (gibberish output until trained).
     pub fn random(cfg: Config, seed: u64) -> Self {
         let mut rng = Lcg::new(seed);
-        let in_proj = Linear::random(cfg.n_mels, cfg.d, &mut rng);
+        let in_proj = Affine::random(cfg.n_mels, cfg.d, &mut rng);
         let blocks = (0..cfg.layers)
             .map(|_| Block::random(&cfg, &mut rng))
             .collect();
-        let head = Linear::random(cfg.d, cfg.vocab, &mut rng);
+        let head = Affine::random(cfg.d, cfg.vocab, &mut rng);
         Self {
             in_proj,
             blocks,
@@ -259,20 +296,20 @@ impl AcousticModel {
                 .collect();
             Ok((t.shape().to_vec(), data))
         };
-        let lin = |p: &str| -> Result<Linear> {
+        let affine = |p: &str| -> Result<Affine> {
             let (ws, w) = get(&format!("{p}.weight"))?;
             let (_, b) = get(&format!("{p}.bias"))?;
-            Ok(Linear {
+            Ok(Affine {
                 out_dim: ws[0],
                 in_dim: ws[1],
                 w,
                 b,
             })
         };
-        let ln = |p: &str| -> Result<LayerNorm> {
+        let norm = |p: &str| -> Result<Normalize> {
             let (_, w) = get(&format!("{p}.weight"))?;
             let (_, b) = get(&format!("{p}.bias"))?;
-            Ok(LayerNorm { w, b, eps: 1e-5 })
+            Ok(Normalize { w, b, eps: 1e-5 })
         };
 
         // Infer config from shapes: in_proj.weight [d, n_mels], head.weight [vocab, d],
@@ -298,23 +335,22 @@ impl AcousticModel {
             vocab,
         };
 
-        let in_proj = lin("in_proj")?;
+        let in_proj = affine("in_proj")?;
         let mut blocks = Vec::with_capacity(layers);
         for i in 0..layers {
             let p = format!("block{i}");
             let (_, decay) = get(&format!("{p}.decay"))?;
             blocks.push(Block {
-                ln1: ln(&format!("{p}.ln1"))?,
-                ssm_in: lin(&format!("{p}.ssm_in"))?,
-                decay,
-                ssm_out: lin(&format!("{p}.ssm_out"))?,
-                ln2: ln(&format!("{p}.ln2"))?,
-                mlp1: lin(&format!("{p}.mlp1"))?,
-                mlp2: lin(&format!("{p}.mlp2"))?,
-                d,
+                ln1: norm(&format!("{p}.ln1"))?,
+                ssm_in: affine(&format!("{p}.ssm_in"))?,
+                scan: Scan { decay },
+                ssm_out: affine(&format!("{p}.ssm_out"))?,
+                ln2: norm(&format!("{p}.ln2"))?,
+                mlp1: affine(&format!("{p}.mlp1"))?,
+                mlp2: affine(&format!("{p}.mlp2"))?,
             });
         }
-        let head = lin("head")?;
+        let head = affine("head")?;
         Ok(Self {
             in_proj,
             blocks,
@@ -333,25 +369,13 @@ impl AcousticModel {
     /// Streaming step: process `frames` (`T × n_mels`) → logits (`T × VOCAB`), threading
     /// the per-block SSM state in `state`. Carrying `state` across calls is **identical**
     /// to one `forward` over the concatenation — the model is fully causal (no lookahead).
+    /// The whole pipeline is one primitive composition: in_proj → blocks → head.
     pub fn step(&self, frames: &[Vec<f32>], state: &mut StreamState) -> Vec<Vec<f32>> {
-        let mut x: Vec<Vec<f32>> = frames
-            .iter()
-            .map(|f| {
-                let mut o = vec![0.0f32; self.cfg.d];
-                self.in_proj.forward(f, &mut o);
-                o
-            })
-            .collect();
+        let mut x = self.in_proj.apply(frames);
         for (bi, block) in self.blocks.iter().enumerate() {
             x = block.forward_seq(&x, &mut state.h[bi]);
         }
-        x.iter()
-            .map(|h| {
-                let mut o = vec![0.0f32; self.cfg.vocab];
-                self.head.forward(h, &mut o);
-                o
-            })
-            .collect()
+        self.head.apply(&x)
     }
 
     /// Batch forward over the whole sequence (fresh state). `frames T×n_mels → T×VOCAB`.
