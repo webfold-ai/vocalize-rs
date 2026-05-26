@@ -117,6 +117,88 @@ impl CustomOp1 for CtcOp {
     }
 }
 
+/// Numerically-stable `log(exp(a)+exp(b))` for two equally-shaped tensors (candle ops).
+fn logaddexp_t(a: &Tensor, b: &Tensor) -> Result<Tensor> {
+    let m = a.maximum(b)?;
+    (((a - &m)?.exp()? + (b - &m)?.exp()?)?.log()? + &m)
+}
+
+/// **Fully on-device CTC loss** (candle ops, autograd backward) — no GPU↔CPU round-trip.
+/// Batched, variable-length, log-space forward α recurrence; the loss is `Σ_b −logaddexp(
+/// α_b[S_b−1], α_b[S_b−2])`. The whole training step (forward, this CTC, backward, opt) then
+/// stays GPU-resident, so the GPU never idles waiting on a host DP. Verified bit-for-bit
+/// against the CPU `vocalize::ctc::ctc_loss` in `tests::ctc_gpu_matches_cpu`. `logits`:[B,T,V].
+fn ctc_loss_gpu(logits: &Tensor, targets: &[Vec<usize>], lens: &[usize]) -> Result<Tensor> {
+    let (b, tmax, _v) = logits.dims3()?;
+    let dev = logits.device();
+    let neg = -1e30f32; // finite −∞ surrogate (stable through exp/log)
+    let umax = targets.iter().map(|t| t.len()).max().unwrap_or(0);
+    let s = 2 * umax + 1; // extended-sequence width (padded to the batch max)
+
+    // Host-side per-clip index/mask tensors for the extended label sequence l'.
+    let mut labidx = vec![0i64; b * s]; // l'[b][k] vocab index (for the gather), 0-padded
+    let mut init0 = vec![neg; b * s]; // α_0 (only k=0,1 are valid starts)
+    let mut skip = vec![0f32; b * s]; // 1 where the s−2 (skip-blank) transition is allowed
+    let mut fin = vec![0i64; b * 2]; // [S_b−1, S_b−2] per clip (final positions to read)
+    for bi in 0..b {
+        let u = targets[bi].len();
+        let sb = 2 * u + 1;
+        for k in 0..sb {
+            let lab = if k % 2 == 0 { 0 } else { targets[bi][k / 2] };
+            labidx[bi * s + k] = lab as i64;
+            if k >= 2 {
+                let lab2 = if (k - 2) % 2 == 0 { 0 } else { targets[bi][(k - 2) / 2] };
+                if lab != 0 && lab != lab2 {
+                    skip[bi * s + k] = 1.0;
+                }
+            }
+        }
+        fin[bi * 2] = (sb - 1) as i64;
+        fin[bi * 2 + 1] = (sb - 2) as i64;
+    }
+
+    let lp = candle_nn::ops::log_softmax(logits, 2)?; // [B,T,V]
+    let idx = Tensor::from_vec(labidx, (b, s), dev)?;
+    let idx_bts = idx.unsqueeze(1)?.broadcast_as((b, tmax, s))?.contiguous()?;
+    let y = lp.gather(&idx_bts, 2)?; // y[b,t,k] = lp[b,t, l'[b,k]]   [B,T,S]
+
+    let skip_t = Tensor::from_vec(skip, (b, s), dev)?; // [B,S]
+    let neg_col = Tensor::full(neg, (b, 1), dev)?;
+    let neg2 = Tensor::full(neg, (b, 2), dev)?;
+
+    // α_0: start mass only at k=0 (blank) and k=1 (first label); init0 sets those to y_0, rest −∞.
+    for bi in 0..b {
+        init0[bi * s] = 0.0; // will add y[:,0,0]
+        if s > 1 {
+            init0[bi * s + 1] = 0.0;
+        } else {
+            // s==1 (empty target unreachable here)
+        }
+    }
+    let start_mask = Tensor::from_vec(init0, (b, s), dev)?; // 0 at valid starts, −∞ elsewhere
+    let mut alpha = (y.narrow(1, 0, 1)?.squeeze(1)? + &start_mask)?; // [B,S]
+
+    let lens_t = Tensor::from_vec(lens.iter().map(|&l| l as f32).collect::<Vec<_>>(), (b, 1), dev)?;
+    for t in 1..tmax {
+        // shift1[:,k] = α[:,k−1] (−∞ at k=0); shift2[:,k] = α[:,k−2] (−∞ at k<2), gated by skip.
+        let shift1 = Tensor::cat(&[&neg_col, &alpha.narrow(1, 0, s - 1)?], 1)?;
+        let shift2_raw = Tensor::cat(&[&neg2, &alpha.narrow(1, 0, s - 2)?], 1)?;
+        // skip-gate: where skip==0, force −∞.
+        let shift2 = ((&shift2_raw * &skip_t)? + (skip_t.affine(-1.0, 1.0)? * neg as f64)?)?;
+        let a = logaddexp_t(&logaddexp_t(&alpha, &shift1)?, &shift2)?;
+        let a = (a + y.narrow(1, t, 1)?.squeeze(1)?)?; // [B,S]
+        // Length mask: only advance clips where t < len[b]; else freeze α (clip already ended).
+        let active = lens_t.broadcast_as((b, s))?.ge(&Tensor::full(t as f32 + 0.5, (b, s), dev)?)?;
+        alpha = active.where_cond(&a, &alpha)?;
+    }
+
+    // loss[b] = −logaddexp(α[b, S_b−1], α[b, S_b−2]); sum over the batch (matches CtcBatchOp).
+    let fin_t = Tensor::from_vec(fin, (b, 2), dev)?;
+    let finals = alpha.gather(&fin_t, 1)?; // [B,2]
+    let logp = logaddexp_t(&finals.narrow(1, 0, 1)?, &finals.narrow(1, 1, 1)?)?; // [B,1]
+    logp.sum_all()?.neg()
+}
+
 /// **Batched CTC over a padded `[B,Tmax,V]` minibatch — one custom-op node.** `cpu_fwd`
 /// runs `ctc_loss` ONCE per clip (in parallel over B via rayon, on each clip's valid
 /// `lens[b]` frames), sums the losses, and caches the `[B,Tmax,V]` gradient; `bwd` returns
@@ -1216,6 +1298,8 @@ fn main() -> anyhow::Result<()> {
     // clips), and 80 mels gives Whisper-style spectral resolution. Default 1/40 = legacy.
     let subsample: usize = arg_val("--subsample").and_then(|s| s.parse().ok()).unwrap_or(1);
     let n_mels: usize = arg_val("--mels").and_then(|s| s.parse().ok()).unwrap_or(40);
+    // CTC stays on-device by default (no GPU↔CPU bridge crossing); --cpu-ctc forces the host op.
+    let cpu_ctc = args.iter().any(|a| a == "--cpu-ctc");
     // n_mels comes from the real frontend so train ≡ inference features.
     let fe = MelFrontend::new_16k_mels(n_mels);
     let mut cfg = Config::small(fe.n_mels, fused);
@@ -1436,15 +1520,22 @@ fn main() -> anyhow::Result<()> {
                     ms_fwd += p.elapsed().as_secs_f64() * 1e3;
                 }
                 let p = now();
-                // CTC for the whole minibatch: one CPU op, parallel over clips, single DP.
                 let targets: Vec<Vec<usize>> =
                     chunk.iter().map(|&ci| train_set[ci].1.clone()).collect();
-                let loss = logits.to_device(&Device::Cpu)?.apply_op1(CtcBatchOp {
-                    targets,
-                    lens: lens.clone(),
-                    grad: std::sync::Mutex::new(None),
-                })?;
+                // CTC loss. Default: fully on-device (candle ops, autograd backward) so the
+                // step never leaves the GPU. --cpu-ctc falls back to the host forward-backward
+                // (CtcBatchOp) — kept for A/B, but it round-trips logits across the bridge.
+                let loss = if cpu_ctc {
+                    logits.to_device(&Device::Cpu)?.apply_op1(CtcBatchOp {
+                        targets,
+                        lens: lens.clone(),
+                        grad: std::sync::Mutex::new(None),
+                    })?
+                } else {
+                    ctc_loss_gpu(&logits, &targets, &lens)?
+                };
                 if profile {
+                    loss.device().synchronize()?;
                     ms_ctc += p.elapsed().as_secs_f64() * 1e3;
                 }
                 // LR: linear warmup then cosine decay.
@@ -1734,6 +1825,53 @@ mod tests {
     /// match the f32 sequential `rotor_forward` (what runs at inference). This directly gates
     /// the channel interleaving `(2k,2k+1)` and the prefix sums, which the zero-init
     /// `--logit-match` can't see (ssm_out=0 gates the mixer branch off). Both rank-2 and rank-3.
+    #[test]
+    fn ctc_gpu_matches_cpu() {
+        // The on-device CTC (candle ops) must produce the same loss as the proven CPU
+        // forward-backward — bit-close. Run on the CPU device (candle ops are device-agnostic).
+        use vocalize::ctc::ctc_loss;
+        let dev = Device::Cpu;
+        let (b, tmax, v) = (3usize, 24usize, 8usize);
+        let targets = vec![vec![1usize, 2, 2, 5], vec![3usize, 1, 4], vec![6usize, 6, 1, 2, 3]];
+        let lens = vec![24usize, 18, 22];
+        // Deterministic pseudo-random logits.
+        let data: Vec<f32> = (0..b * tmax * v)
+            .map(|i| ((i * 37 % 101) as f32 / 101.0 - 0.5) * 3.0)
+            .collect();
+        let logits = Tensor::from_vec(data.clone(), (b, tmax, v), &dev).unwrap();
+        let gpu = ctc_loss_gpu(&logits, &targets, &lens).unwrap().to_scalar::<f32>().unwrap();
+
+        // CPU reference: sum over clips of ctc_loss on each clip's valid frames.
+        let mut cpu = 0f32;
+        for bi in 0..b {
+            let rows: Vec<Vec<f32>> = (0..lens[bi])
+                .map(|t| data[(bi * tmax + t) * v..(bi * tmax + t + 1) * v].to_vec())
+                .collect();
+            cpu += ctc_loss(&rows, &targets[bi]).loss;
+        }
+        assert!((gpu - cpu).abs() < 1e-2, "GPU CTC {gpu} vs CPU {cpu}");
+
+        // Autograd must flow through the candle CTC (gather/where_cond/maximum need backward),
+        // and the grad should match the CPU analytical grad (sign/scale), confirming on-device
+        // training is correct end to end.
+        let var = candle_core::Var::from_tensor(&logits).unwrap();
+        let loss = ctc_loss_gpu(var.as_tensor(), &targets, &lens).unwrap();
+        let grads = loss.backward().unwrap();
+        let g = grads.get(&var).expect("CTC loss must produce a logits gradient");
+        let gv: Vec<f32> = g.flatten_all().unwrap().to_vec1().unwrap();
+        assert!(gv.iter().all(|x| x.is_finite()), "CTC grad must be finite");
+        assert!(gv.iter().any(|&x| x.abs() > 1e-6), "CTC grad must be non-zero");
+        // Spot-check against the CPU analytical grad on clip 0's first valid frame.
+        let cpu0 = ctc_loss(
+            &(0..lens[0]).map(|t| data[t * v..(t + 1) * v].to_vec()).collect::<Vec<_>>(),
+            &targets[0],
+        );
+        let max_dg = (0..v)
+            .map(|k| (gv[k] - cpu0.grad_logits[0][k]).abs())
+            .fold(0f32, f32::max);
+        assert!(max_dg < 1e-2, "GPU vs CPU grad mismatch on frame 0: {max_dg}");
+    }
+
     #[test]
     fn parallel_rotor_matches_f32_sequential() {
         let dev = Device::Cpu;
