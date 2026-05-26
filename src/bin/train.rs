@@ -117,6 +117,33 @@ impl CustomOp1 for CtcOp {
     }
 }
 
+/// Clip gradients to a global L2 norm (in place in the GradStore), the standard stabilizer for
+/// larger models — a single loss spike sent d=512 to NaN at ep2. Returns the pre-clip global
+/// norm (for logging/tuning); a NaN norm signals non-finite grads so the caller skips the step.
+/// `max_norm <= 0` disables clipping.
+fn clip_grad_norm(
+    grads: &mut candle_core::backprop::GradStore,
+    vars: &[candle_core::Var],
+    max_norm: f64,
+) -> Result<f32> {
+    let mut total = 0f64;
+    for v in vars {
+        if let Some(g) = grads.get(v.as_tensor()) {
+            total += g.sqr()?.sum_all()?.to_scalar::<f32>()? as f64;
+        }
+    }
+    let norm = total.sqrt();
+    if max_norm > 0.0 && norm.is_finite() && norm > max_norm {
+        let scale = max_norm / (norm + 1e-6);
+        for v in vars {
+            if let Some(g) = grads.get(v.as_tensor()).cloned() {
+                grads.insert(v.as_tensor(), g.affine(scale, 0.0)?);
+            }
+        }
+    }
+    Ok(norm as f32)
+}
+
 /// Numerically-stable `log(exp(a)+exp(b))` for two equally-shaped tensors (candle ops).
 fn logaddexp_t(a: &Tensor, b: &Tensor) -> Result<Tensor> {
     let m = a.maximum(b)?;
@@ -1300,6 +1327,8 @@ fn main() -> anyhow::Result<()> {
     let n_mels: usize = arg_val("--mels").and_then(|s| s.parse().ok()).unwrap_or(40);
     // CTC stays on-device by default (no GPU↔CPU bridge crossing); --cpu-ctc forces the host op.
     let cpu_ctc = args.iter().any(|a| a == "--cpu-ctc");
+    // Global-norm gradient clip (stabilizes larger models against loss-spike NaNs). 0 = off.
+    let clip: f64 = arg_val("--clip").and_then(|s| s.parse().ok()).unwrap_or(10.0);
     // n_mels comes from the real frontend so train ≡ inference features.
     let fe = MelFrontend::new_16k_mels(n_mels);
     let mut cfg = Config::small(fe.n_mels, fused);
@@ -1465,9 +1494,11 @@ fn main() -> anyhow::Result<()> {
         // LR schedule: linear warmup (~5% of steps, ≤2000) then cosine decay to ~0.
         let total_steps = (epochs * batches.len()).max(1);
         let warmup = (total_steps / 20).clamp(1, 2000);
-        println!("  specaug={specaug}, device={dev:?}, warmup={warmup}/{total_steps} steps, cosine decay");
+        println!("  specaug={specaug}, device={dev:?}, warmup={warmup}/{total_steps} steps, cosine decay, grad-clip={clip}");
+        let all_vars = varmap.all_vars(); // for gradient-norm clipping
         let t0 = std::time::Instant::now();
         let mut steps_done = 0usize;
+        let mut skipped = 0usize; // non-finite (NaN/Inf) steps dropped
         let mut aug_rng = 0x9E37_79B9_7F4A_7C15u64;
         // --profile phase accumulators (ms): collate, forward, ctc, backward, opt-step.
         let (mut ms_col, mut ms_fwd, mut ms_ctc) = (0f64, 0f64, 0f64);
@@ -1477,6 +1508,7 @@ fn main() -> anyhow::Result<()> {
             let mut bidx: Vec<usize> = (0..batches.len()).collect();
             shuffle(&mut bidx);
             let (mut epoch_loss, mut nb) = (0f32, 0usize);
+            let mut max_gnorm = 0f32; // peak grad norm this epoch (to tune --clip)
             for &bi in &bidx {
                 let chunk = &batches[bi];
                 let p = now();
@@ -1542,17 +1574,27 @@ fn main() -> anyhow::Result<()> {
                     lr * 0.5 * (1.0 + (std::f64::consts::PI * pf).cos())
                 };
                 opt.set_learning_rate(lr_t);
+                // Always take explicit grads so we can clip them: global-norm gradient clipping
+                // is the standard stabilizer for larger models (a single loss spike sent d=512
+                // to NaN at ep2). Also skip any step whose loss/grads aren't finite (safety net).
+                let p_bwd = now();
+                let mut grads = loss.backward()?;
                 if profile {
-                    let p = now();
-                    let grads = loss.backward()?;
-                    ms_bwd += p.elapsed().as_secs_f64() * 1e3;
-                    let p = now();
-                    opt.step(&grads)?;
-                    ms_opt += p.elapsed().as_secs_f64() * 1e3;
-                } else {
-                    opt.backward_step(&loss)?;
+                    ms_bwd += p_bwd.elapsed().as_secs_f64() * 1e3;
                 }
-                epoch_loss += loss.to_scalar::<f32>()? / chunk.len() as f32;
+                let gnorm = clip_grad_norm(&mut grads, &all_vars, clip)?;
+                let loss_val = loss.to_scalar::<f32>()?;
+                let p_opt = now();
+                if loss_val.is_finite() && gnorm.is_finite() {
+                    opt.step(&grads)?;
+                } else {
+                    skipped += 1; // non-finite: drop this update rather than corrupt the weights
+                }
+                if profile {
+                    ms_opt += p_opt.elapsed().as_secs_f64() * 1e3;
+                }
+                max_gnorm = max_gnorm.max(gnorm);
+                epoch_loss += if loss_val.is_finite() { loss_val / chunk.len() as f32 } else { 0.0 };
                 nb += 1;
                 steps_done += 1;
             }
@@ -1570,8 +1612,9 @@ fn main() -> anyhow::Result<()> {
             } else {
                 format!(", eval CER {:.3}", eval_cer_f32(&ckpt, &eval_set)?)
             };
+            let skip_note = if skipped > 0 { format!(", {skipped} skipped") } else { String::new() };
             println!(
-                "  epoch {:>3}/{epochs}  mean train loss {:.4}{cer_note}",
+                "  epoch {:>3}/{epochs}  mean train loss {:.4}{cer_note}  (max|grad|={max_gnorm:.1}{skip_note})",
                 epoch + 1,
                 epoch_loss / nb.max(1) as f32
             );
