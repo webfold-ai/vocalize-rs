@@ -17,6 +17,7 @@ pub mod dataset;
 pub mod decode;
 pub mod dsp;
 pub mod engine;
+pub mod lm;
 pub mod mic;
 pub mod model;
 pub mod rotor;

@@ -24,11 +24,23 @@
 //! Everything here is model-agnostic: it consumes `T x V` logits, so trained
 //! weights for `AcousticModel` slot in unchanged.
 
+use crate::lm::CharLm;
 use crate::model::VOCAB;
 use std::collections::HashMap;
 
 /// CTC blank index (must match `ctc::BLANK` and the `model` vocab).
 const BLANK: usize = 0;
+
+/// Language-model shallow-fusion settings for beam search. The beam's CTC probabilities stay
+/// pure; the LM contributes an additive per-prefix score `α·Σ log P_lm(c|h) + β·(#chars)` used
+/// only for pruning and final ranking. `α` weights the LM; `β` is a per-character bonus that
+/// offsets the LM's bias against longer hypotheses (the usual insertion-bonus knob).
+#[derive(Clone, Copy)]
+pub struct LmFusion<'a> {
+    pub lm: &'a CharLm,
+    pub alpha: f32,
+    pub beta: f32,
+}
 
 /// `0 = blank, 1 = space, 2..=27 = a..z, 28 = apostrophe` — the `model` vocab.
 pub fn idx_to_char(i: usize) -> Option<char> {
@@ -155,12 +167,36 @@ impl Trie {
         out.reverse();
         out
     }
+
+    /// The last `k` labels of a node's prefix (LM history), most recent last. O(k), not O(L).
+    fn tail(&self, mut id: u32, k: usize) -> Vec<usize> {
+        let mut out = Vec::with_capacity(k);
+        while id != Self::ROOT && out.len() < k {
+            out.push(self.label[id as usize] as usize);
+            id = self.parent[id as usize];
+        }
+        out.reverse();
+        out
+    }
 }
 
 /// Standard CTC **prefix beam search** (no LM), log-space, trie-backed, extending
 /// to every non-blank symbol each frame. This is the exact reference decoder.
 pub fn ctc_beam_decode(logits: &[Vec<f32>], beam_width: usize) -> String {
-    decode_inner(logits, beam_width, None, VOCAB).0
+    decode_inner(logits, beam_width, None, VOCAB, None).0
+}
+
+/// CTC prefix beam search with **language-model shallow fusion** — the same beam search,
+/// re-ranked each frame by `α·log P_lm(prefix) + β·len`. This is the no-retraining CER lever:
+/// it fixes CTC's per-frame independence by preferring hypotheses that spell real words.
+/// `top_n` caps per-frame symbol extensions (`VOCAB-1` = no cutoff).
+pub fn ctc_beam_decode_lm(
+    logits: &[Vec<f32>],
+    beam_width: usize,
+    lm: LmFusion,
+    top_n: usize,
+) -> String {
+    decode_inner(logits, beam_width, None, top_n, Some(lm)).0
 }
 
 /// Like [`ctc_beam_decode`] but each frame only extends prefixes by the `top_n`
@@ -170,7 +206,7 @@ pub fn ctc_beam_decode(logits: &[Vec<f32>], beam_width: usize) -> String {
 /// `top_n`. `top_n ≥ VOCAB-1` is identical to [`ctc_beam_decode`]. `decode_eval`
 /// A/Bs the speed/accuracy trade.
 pub fn ctc_beam_decode_topn(logits: &[Vec<f32>], beam_width: usize, top_n: usize) -> String {
-    decode_inner(logits, beam_width, None, top_n).0
+    decode_inner(logits, beam_width, None, top_n, None).0
 }
 
 /// CTC prefix beam search with the **action-amplitude prune** (Sanguine's
@@ -185,7 +221,7 @@ pub fn ctc_beam_decode_pruned(
     beam_width: usize,
     amp_threshold: f32,
 ) -> (String, BeamStats) {
-    decode_inner(logits, beam_width, Some(amp_threshold), VOCAB)
+    decode_inner(logits, beam_width, Some(amp_threshold), VOCAB, None)
 }
 
 fn decode_inner(
@@ -193,6 +229,7 @@ fn decode_inner(
     beam_width: usize,
     amp_threshold: Option<f32>,
     top_n: usize,
+    lm: Option<LmFusion>,
 ) -> (String, BeamStats) {
     let mut stats = BeamStats::default();
     if logits.is_empty() {
@@ -209,6 +246,12 @@ fn decode_inner(
             nb: f32::NEG_INFINITY,
         },
     )];
+
+    // Accumulated LM score per node: α·Σ log P_lm(c|h) + β·len, computed once per node when
+    // its edge is first taken. Used as an additive re-ranking score (the CTC probs stay pure).
+    // ROOT = 0 (via the unwrap_or below). Empty unless LM fusion is enabled.
+    let mut lm_acc: HashMap<u32, f32> = HashMap::new();
+    let lm_of = |acc: &HashMap<u32, f32>, node: u32| acc.get(&node).copied().unwrap_or(0.0);
 
     // Running-action history per node: (sₙ₋₁, sₙ₋₂), sₖ = −log total. Pruned-only;
     // nodes with <2 steps of history are exempt (the 2nd difference is undefined).
@@ -258,6 +301,15 @@ fn decode_inner(
             // (3) extend by each active non-blank label c → child node.
             for &c in active {
                 let child = trie.child(node, c as u32);
+                // First time this edge is taken, score the new char under the LM and fold it
+                // into the child's accumulated LM score (parent's + α·log P_lm(c|history) + β).
+                if let Some(f) = lm {
+                    if !lm_acc.contains_key(&child) {
+                        let hist = trie.tail(node, f.lm.order().saturating_sub(1));
+                        let parent_acc = lm_of(&lm_acc, node);
+                        lm_acc.insert(child, parent_acc + f.alpha * f.lm.log_score(&hist, c) + f.beta);
+                    }
+                }
                 // Repeating the last label needs a separating blank, so it draws
                 // only from the blank-ending mass `pp.b`.
                 let add = if last == Some(c) {
@@ -301,9 +353,12 @@ fn decode_inner(
             next.iter().map(|(&n, &p)| (n, p)).collect()
         };
 
-        // Keep the top `beam_width` by total log-prob; tie-break on node id for a
-        // deterministic result.
-        survivors.sort_unstable_by(|a, b| b.1.total().total_cmp(&a.1.total()).then(a.0.cmp(&b.0)));
+        // Keep the top `beam_width` by the LM-augmented score (pure CTC total when no LM);
+        // tie-break on node id for a deterministic result.
+        survivors.sort_unstable_by(|a, b| {
+            let (sa, sb) = (a.1.total() + lm_of(&lm_acc, a.0), b.1.total() + lm_of(&lm_acc, b.0));
+            sb.total_cmp(&sa).then(a.0.cmp(&b.0))
+        });
         survivors.truncate(beam_width.max(1));
 
         if amp_threshold.is_some() {
@@ -479,6 +534,34 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn lm_breaks_acoustic_tie_toward_real_word() {
+        use crate::lm::CharLm;
+        // Acoustics slightly favor 'k' over 'c' for the first sound. "kat" is gibberish; "cat"
+        // is a word the LM has seen — with fusion the beam should flip "kat" → "cat".
+        let big = 8.0f32;
+        let mut blank = vec![0.0f32; VOCAB];
+        blank[BLANK] = big;
+        let mut rows = vec![blank.clone()];
+        let mut amb = vec![0.0f32; VOCAB];
+        amb[char_to_idx('k').unwrap()] = big; // k favored
+        amb[char_to_idx('c').unwrap()] = big - 0.5;
+        rows.push(amb);
+        for c in ['a', 't'] {
+            rows.push(blank.clone());
+            let mut r = vec![0.0f32; VOCAB];
+            r[char_to_idx(c).unwrap()] = big;
+            rows.push(r);
+        }
+        rows.push(blank);
+
+        assert_eq!(ctc_beam_decode(&rows, 16), "kat", "no LM → acoustics win");
+        let corpus = ["the cat sat the cat ran a cat and a cat"];
+        let lm = CharLm::train(&corpus, 4);
+        let fused = ctc_beam_decode_lm(&rows, 16, LmFusion { lm: &lm, alpha: 2.0, beta: 0.0 }, VOCAB);
+        assert_eq!(fused, "cat", "LM should flip kat → cat");
     }
 
     #[test]

@@ -1163,6 +1163,9 @@ fn main() -> anyhow::Result<()> {
     if args.iter().any(|a| a == "--logit-match") {
         return logit_match(&dev);
     }
+    if args.iter().any(|a| a == "--decode-eval") {
+        return decode_eval_real(&args);
+    }
     if args.iter().any(|a| a == "--check-chunked") {
         return check_chunked(&dev);
     }
@@ -1519,6 +1522,100 @@ fn main() -> anyhow::Result<()> {
 /// epoch checkpoint). Runs on CPU with no autograd graph and no CUDA allocator pool, so it
 /// can't contend with / OOM the GPU training step — and it's the *same* path inference uses
 /// (verified equal to the candle trainer by `--logit-match`), so the metric is unchanged.
+/// Decode-time CER A/B on a TRAINED checkpoint: greedy vs beam vs beam+LM, over a real eval
+/// manifest, with an α sweep. This is the no-retraining accuracy lever — it measures how much
+/// a character LM (shallow fusion) repairs CTC's per-frame-independent gibberish. CPU/f32 only.
+///   train --decode-eval --model data/model.safetensors --eval data/res_eval.tsv \
+///         --lm-manifest data/train-clean-100.tsv [--beam 16 --lm-order 6 --lm-beta 0.5]
+fn decode_eval_real(args: &[String]) -> anyhow::Result<()> {
+    use vocalize::decode::{ctc_beam_decode, ctc_beam_decode_lm, idx_to_char, LmFusion};
+    use vocalize::lm::CharLm;
+    use vocalize::model::AcousticModel;
+    let av = |k: &str| {
+        args.iter()
+            .position(|a| a == k)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
+    let model_path = av("--model").ok_or_else(|| anyhow::anyhow!("--decode-eval needs --model <ckpt>"))?;
+    let eval_manifest = av("--eval").ok_or_else(|| anyhow::anyhow!("--decode-eval needs --eval <manifest>"))?;
+    let lm_manifest = av("--lm-manifest").or_else(|| av("--manifest"));
+    let order: usize = av("--lm-order").and_then(|s| s.parse().ok()).unwrap_or(6);
+    let beam: usize = av("--beam").and_then(|s| s.parse().ok()).unwrap_or(16);
+    let beta: f32 = av("--lm-beta").and_then(|s| s.parse().ok()).unwrap_or(0.5);
+
+    let fe = MelFrontend::new_16k();
+    let model = AcousticModel::load_weights(&model_path)?;
+    let cmvn = dataset::load_cmvn(&format!("{model_path}.norm"));
+    println!("decode-eval: model {model_path} (cmvn={})", cmvn.is_some());
+
+    // Eval set: features + CMVN, exactly like training's eval path.
+    let mut ev = dataset::load_examples_cached(&eval_manifest, &fe)?;
+    if let Some((mean, inv)) = &cmvn {
+        dataset::apply_cmvn(&mut ev, mean, inv);
+    }
+    println!("  eval: {} clips from {eval_manifest}", ev.len());
+
+    // LM: train a char n-gram from the manifest's transcripts (text column only — no audio
+    // decode needed, so read the TSV directly). Held out from the eval set (different manifest).
+    let lm = match &lm_manifest {
+        Some(m) => {
+            let raw = std::fs::read_to_string(m)?;
+            let texts: Vec<String> = raw
+                .lines()
+                .filter_map(|l| l.split('\t').nth(1))
+                .map(dataset::normalize_text)
+                .filter(|t| !t.is_empty())
+                .collect();
+            let lm = CharLm::train(&texts, order);
+            println!("  LM: order {order}, {} n-grams from {} texts in {m}", lm.len(), texts.len());
+            Some(lm)
+        }
+        None => {
+            println!("  (no --lm-manifest — greedy/beam only)");
+            None
+        }
+    };
+
+    // Forward once per clip (reuse logits across decoders).
+    let logits: Vec<Vec<Vec<f32>>> = ev.iter().map(|e| model.forward(&e.frames)).collect();
+    let to_text = |ids: &[usize]| -> String { ids.iter().filter_map(|&i| idx_to_char(i)).collect() };
+    let n = ev.len().max(1) as f32;
+
+    let (mut g, mut b) = (0f32, 0f32);
+    for (e, lg) in ev.iter().zip(&logits) {
+        g += cer(&e.text, &to_text(&greedy_collapse(lg)));
+        b += cer(&e.text, &ctc_beam_decode(lg, beam));
+    }
+    println!("\n  greedy        CER {:.4}", g / n);
+    println!("  beam (w={beam:<2})    CER {:.4}", b / n);
+
+    if let Some(lm) = &lm {
+        println!("\n  beam+LM α-sweep (beam={beam}, β={beta}, order={order}):");
+        let mut best = (f32::INFINITY, 0f32);
+        for alpha in [0.1f32, 0.3, 0.5, 0.8, 1.2, 1.8, 2.5] {
+            let mut c = 0f32;
+            for (e, lg) in ev.iter().zip(&logits) {
+                let h = ctc_beam_decode_lm(lg, beam, LmFusion { lm, alpha, beta }, VOCAB);
+                c += cer(&e.text, &h);
+            }
+            let cer_a = c / n;
+            if cer_a < best.0 {
+                best = (cer_a, alpha);
+            }
+            println!("    α={alpha:>4.1}   CER {cer_a:.4}");
+        }
+        println!(
+            "\n  best: beam+LM CER {:.4} at α={:.1}  (greedy {:.4} → −{:.1}% relative)",
+            best.0,
+            best.1,
+            g / n,
+            100.0 * (g / n - best.0) / (g / n).max(1e-6)
+        );
+    }
+    Ok(())
+}
+
 fn eval_cer_f32(ckpt: &str, set: &[(Tensor, Vec<usize>, String)]) -> anyhow::Result<f32> {
     let m = AcousticModel::load_weights(ckpt)?;
     let (mut tot, mut n) = (0f32, 0usize);
