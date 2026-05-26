@@ -1362,9 +1362,15 @@ fn main() -> anyhow::Result<()> {
         }
     );
 
-    let varmap = VarMap::new();
+    let mut varmap = VarMap::new();
     let vb = VarBuilder::from_varmap(&varmap, candle_core::DType::F32, &dev);
     let model = Model::new(&cfg, vb)?;
+    // Warm-start (continue from a prior checkpoint) instead of cold-starting from random init.
+    // Loads tensors by name into the existing vars — requires the SAME architecture/shapes.
+    if let Some(p) = arg_val("--init-from") {
+        varmap.load(&p)?;
+        println!("warm-started from {p}");
+    }
     let params: usize = varmap.all_vars().iter().map(|v| v.elem_count()).sum();
     println!(
         "config-S: d={}, layers={}, mlp×{}, n_mels={}, vocab={} → {:.2} M params",
@@ -1499,6 +1505,7 @@ fn main() -> anyhow::Result<()> {
         let t0 = std::time::Instant::now();
         let mut steps_done = 0usize;
         let mut skipped = 0usize; // non-finite (NaN/Inf) steps dropped
+        let mut best_cer = f32::INFINITY; // keep the best checkpoint, not just the last
         let mut aug_rng = 0x9E37_79B9_7F4A_7C15u64;
         // --profile phase accumulators (ms): collate, forward, ctc, backward, opt-step.
         let (mut ms_col, mut ms_fwd, mut ms_ctc) = (0f64, 0f64, 0f64);
@@ -1610,7 +1617,16 @@ fn main() -> anyhow::Result<()> {
             let cer_note = if eval_set.is_empty() {
                 String::new()
             } else {
-                format!(", eval CER {:.3}", eval_cer_f32(&ckpt, &eval_set)?)
+                let cer = eval_cer_f32(&ckpt, &eval_set)?;
+                // Keep the BEST checkpoint aside so a later divergent epoch can't overwrite it.
+                if cer < best_cer {
+                    best_cer = cer;
+                    if let Some(p) = &save_path {
+                        let _ = std::fs::copy(&ckpt, format!("{p}.best"));
+                        let _ = std::fs::copy(format!("{p}.norm"), format!("{p}.best.norm"));
+                    }
+                }
+                format!(", eval CER {cer:.3} (best {best_cer:.3})")
             };
             let skip_note = if skipped > 0 { format!(", {skipped} skipped") } else { String::new() };
             println!(
