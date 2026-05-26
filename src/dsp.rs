@@ -22,11 +22,18 @@ pub struct MelFrontend {
 impl MelFrontend {
     /// 16 kHz mono, 25 ms / 10 ms frames, 40 mel bins, 13 MFCCs.
     pub fn new_16k() -> Self {
+        Self::new_16k_mels(40)
+    }
+
+    /// Like [`Self::new_16k`] but with a chosen mel-bin count. The conv-subsampling
+    /// acoustic model uses 80 (Whisper-style spectral resolution); the legacy 40-mel
+    /// checkpoints keep loading via [`Self::new_16k`]. Frame/hop/FFT are unchanged so the
+    /// only thing that varies is filterbank resolution.
+    pub fn new_16k_mels(n_mels: usize) -> Self {
         let sample_rate = 16_000.0;
         let frame_len = 400;
         let hop_len = 160;
         let n_fft = 512;
-        let n_mels = 40;
         let n_mfcc = 13;
         let window = hann(frame_len);
         let mel_fb = mel_filterbank(n_mels, n_fft, sample_rate, 0.0, 8_000.0);
