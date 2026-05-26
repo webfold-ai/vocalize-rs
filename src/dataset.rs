@@ -80,31 +80,36 @@ pub fn load_examples(manifest: &str, fe: &MelFrontend) -> Result<Vec<Example>> {
     let entries = load_manifest(manifest)?;
     let examples: Vec<Example> = entries
         .par_iter()
-        .filter_map(|(wav, raw)| {
-            let signal = match read_audio_16k_mono(wav) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("  skip {wav}: {e}");
-                    return None;
-                }
-            };
-            let frames = fe.logmel(&signal);
-            let labels = text_to_labels(raw);
-            // CTC needs ≥ one frame per label, plus a blank between adjacent repeats.
-            let repeats = labels.windows(2).filter(|w| w[0] == w[1]).count();
-            let min_frames = labels.len() + repeats;
-            if frames.is_empty() || labels.is_empty() || frames.len() < min_frames {
-                return None;
-            }
-            Some(Example {
-                frames,
-                labels,
-                text: normalize_text(raw),
-                source: wav.clone(),
-            })
-        })
+        .filter_map(|(wav, raw)| decode_one(wav, raw, fe))
         .collect();
     Ok(examples)
+}
+
+/// Decode + featurize one clip (audio → log-mel) and build its [`Example`], or `None` if
+/// unusable (decode error, empty, or too short for CTC). Shared by [`load_examples`] and the
+/// streaming cache builder.
+fn decode_one(wav: &str, raw: &str, fe: &MelFrontend) -> Option<Example> {
+    let signal = match read_audio_16k_mono(wav) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("  skip {wav}: {e}");
+            return None;
+        }
+    };
+    let frames = fe.logmel(&signal);
+    let labels = text_to_labels(raw);
+    // CTC needs ≥ one frame per label, plus a blank between adjacent repeats.
+    let repeats = labels.windows(2).filter(|w| w[0] == w[1]).count();
+    let min_frames = labels.len() + repeats;
+    if frames.is_empty() || labels.is_empty() || frames.len() < min_frames {
+        return None;
+    }
+    Some(Example {
+        frames,
+        labels,
+        text: normalize_text(raw),
+        source: wav.to_string(),
+    })
 }
 
 // ── Feature cache ──────────────────────────────────────────────────────────
@@ -137,6 +142,26 @@ fn rd_u32(r: &mut dyn Read) -> std::io::Result<u32> {
     Ok(u32::from_le_bytes(b))
 }
 
+/// Write one clip's record: source, text, labels, then `[n_frames, dim]` + the flat f32 block.
+fn write_record(w: &mut impl Write, e: &Example) -> std::io::Result<()> {
+    for s in [e.source.as_bytes(), e.text.as_bytes()] {
+        w.write_all(&(s.len() as u32).to_le_bytes())?;
+        w.write_all(s)?;
+    }
+    w.write_all(&(e.labels.len() as u32).to_le_bytes())?;
+    for &l in &e.labels {
+        w.write_all(&(l as u32).to_le_bytes())?;
+    }
+    let dim = e.frames.first().map(|f| f.len()).unwrap_or(0);
+    w.write_all(&(e.frames.len() as u32).to_le_bytes())?;
+    w.write_all(&(dim as u32).to_le_bytes())?;
+    for f in &e.frames {
+        let bytes: Vec<u8> = f.iter().flat_map(|x| x.to_le_bytes()).collect();
+        w.write_all(&bytes)?;
+    }
+    Ok(())
+}
+
 fn write_feat_cache(path: &Path, exs: &[Example]) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
     {
@@ -145,22 +170,7 @@ fn write_feat_cache(path: &Path, exs: &[Example]) -> std::io::Result<()> {
         w.write_all(&FEAT_CACHE_VERSION.to_le_bytes())?;
         w.write_all(&(exs.len() as u64).to_le_bytes())?;
         for e in exs {
-            for s in [e.source.as_bytes(), e.text.as_bytes()] {
-                w.write_all(&(s.len() as u32).to_le_bytes())?;
-                w.write_all(s)?;
-            }
-            w.write_all(&(e.labels.len() as u32).to_le_bytes())?;
-            for &l in &e.labels {
-                w.write_all(&(l as u32).to_le_bytes())?;
-            }
-            let dim = e.frames.first().map(|f| f.len()).unwrap_or(0);
-            w.write_all(&(e.frames.len() as u32).to_le_bytes())?;
-            w.write_all(&(dim as u32).to_le_bytes())?;
-            // flat f32 block (one write per frame keeps it simple; BufWriter coalesces)
-            for f in &e.frames {
-                let bytes: Vec<u8> = f.iter().flat_map(|x| x.to_le_bytes()).collect();
-                w.write_all(&bytes)?;
-            }
+            write_record(&mut w, e)?;
         }
         w.flush()?;
     }
@@ -221,6 +231,189 @@ pub fn load_examples_cached(manifest: &str, fe: &MelFrontend) -> Result<Vec<Exam
         Err(e) => eprintln!("  features: cache write failed ({e}) — will recompute next run"),
     }
     Ok(exs)
+}
+
+// ── Streaming feature store ─────────────────────────────────────────────────
+// For corpora too large to hold in RAM (or to keep resident on the GPU), the store keeps only
+// a per-clip index in memory — byte offset + labels + text + frame count (~MBs even for 1000s
+// of hours) — and reads each clip's frames from the on-disk cache on demand, one batch at a
+// time. O(batch) memory instead of O(corpus); the frames never sit resident on the GPU.
+
+/// A clip's location in the cache file plus its lightweight metadata (kept in RAM).
+pub struct ClipRef {
+    pub n_frames: usize,
+    pub dim: usize,
+    frame_off: u64, // byte offset of this clip's f32 frame block
+    pub labels: Vec<usize>,
+    pub text: String,
+}
+
+/// Streaming, memory-frugal feature source (see module note above).
+pub struct FeatStore {
+    path: std::path::PathBuf,
+    pub clips: Vec<ClipRef>,
+    pub mean: Vec<f32>, // global CMVN (identity if disabled)
+    pub inv: Vec<f32>,
+}
+
+impl FeatStore {
+    /// Open the cache for `manifest` — building it in **chunks** if absent (never holding the
+    /// whole corpus in RAM) — index it, and compute/load global CMVN (identity if `!use_cmvn`).
+    pub fn open(manifest: &str, fe: &MelFrontend, use_cmvn: bool) -> Result<Self> {
+        let path = feat_cache_path(manifest, fe);
+        if !path.exists() {
+            build_cache_streaming(manifest, fe, &path)?;
+        }
+        let clips = index_cache(&path)?;
+        let total_frames: u64 = clips.iter().map(|c| c.n_frames as u64).sum();
+        eprintln!(
+            "  features: indexed {} clips ({:.1}h) from cache {} — streaming",
+            clips.len(),
+            total_frames as f64 / 100.0 / 3600.0,
+            path.display()
+        );
+        let (mean, inv) = if use_cmvn {
+            load_or_compute_cmvn(&path, fe.n_mels, &clips)?
+        } else {
+            (vec![0.0; fe.n_mels], vec![1.0; fe.n_mels])
+        };
+        Ok(FeatStore { path, clips, mean, inv })
+    }
+
+    /// Read clip `i`'s frames from disk and apply CMVN. O(clip) memory.
+    pub fn frames_cmvn(&self, i: usize) -> std::io::Result<Vec<Vec<f32>>> {
+        use std::io::{Read, Seek, SeekFrom};
+        let c = &self.clips[i];
+        let mut f = std::fs::File::open(&self.path)?;
+        f.seek(SeekFrom::Start(c.frame_off))?;
+        let mut buf = vec![0u8; c.n_frames * c.dim * 4];
+        f.read_exact(&mut buf)?;
+        Ok(buf
+            .chunks_exact(c.dim * 4)
+            .map(|row| {
+                row.chunks_exact(4)
+                    .enumerate()
+                    .map(|(j, b)| {
+                        (f32::from_le_bytes([b[0], b[1], b[2], b[3]]) - self.mean[j]) * self.inv[j]
+                    })
+                    .collect()
+            })
+            .collect())
+    }
+}
+
+/// Build the feature cache from `manifest` in chunks: decode each chunk in parallel, append its
+/// records to the file, free it — so peak RAM is O(chunk), not O(corpus). Same on-disk format as
+/// [`write_feat_cache`], so existing caches are interchangeable.
+fn build_cache_streaming(manifest: &str, fe: &MelFrontend, path: &Path) -> Result<()> {
+    use rayon::prelude::*;
+    use std::io::{Seek, SeekFrom};
+    const CHUNK: usize = 2000;
+    let entries = load_manifest(manifest)?;
+    let total = entries.len();
+    let tmp = path.with_extension("tmp");
+    let mut w = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
+    w.write_all(&FEAT_CACHE_MAGIC.to_le_bytes())?;
+    w.write_all(&FEAT_CACHE_VERSION.to_le_bytes())?;
+    w.write_all(&0u64.to_le_bytes())?; // placeholder count; patched after the streaming pass
+    let mut count: u64 = 0;
+    for (ci, chunk) in entries.chunks(CHUNK).enumerate() {
+        let exs: Vec<Example> = chunk
+            .par_iter()
+            .filter_map(|(wav, raw)| decode_one(wav, raw, fe))
+            .collect();
+        for e in &exs {
+            write_record(&mut w, e)?;
+            count += 1;
+        }
+        eprintln!("  building cache: {}/{total} clips scanned, {count} kept", ((ci + 1) * CHUNK).min(total));
+    }
+    w.flush()?;
+    let mut f = w.into_inner().map_err(|e| anyhow::anyhow!("cache flush: {e}"))?;
+    f.seek(SeekFrom::Start(8))?;
+    f.write_all(&count.to_le_bytes())?; // real clip count
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Scan the cache once, recording each clip's frame-block offset + metadata (seeking past the
+/// frame bytes). O(corpus) seeks, O(metadata) memory — no frames loaded.
+fn index_cache(path: &Path) -> Result<Vec<ClipRef>> {
+    use std::io::{Read, Seek};
+    let mut r = std::io::BufReader::new(std::fs::File::open(path)?);
+    if rd_u32(&mut r)? != FEAT_CACHE_MAGIC {
+        anyhow::bail!("{}: bad cache magic", path.display());
+    }
+    if rd_u32(&mut r)? != FEAT_CACHE_VERSION {
+        anyhow::bail!("{}: stale cache version", path.display());
+    }
+    let mut cb = [0u8; 8];
+    r.read_exact(&mut cb)?;
+    let count = u64::from_le_bytes(cb) as usize;
+    let read_str = |r: &mut dyn Read| -> std::io::Result<String> {
+        let n = rd_u32(r)? as usize;
+        let mut b = vec![0u8; n];
+        r.read_exact(&mut b)?;
+        Ok(String::from_utf8_lossy(&b).into_owned())
+    };
+    let mut clips = Vec::with_capacity(count);
+    for _ in 0..count {
+        let _source = read_str(&mut r)?;
+        let text = read_str(&mut r)?;
+        let nl = rd_u32(&mut r)? as usize;
+        let mut labels = Vec::with_capacity(nl);
+        for _ in 0..nl {
+            labels.push(rd_u32(&mut r)? as usize);
+        }
+        let n_frames = rd_u32(&mut r)? as usize;
+        let dim = rd_u32(&mut r)? as usize;
+        let frame_off = r.stream_position()?; // start of the frame block
+        r.seek_relative((n_frames * dim * 4) as i64)?; // skip the frames (no read)
+        clips.push(ClipRef { n_frames, dim, frame_off, labels, text });
+    }
+    Ok(clips)
+}
+
+/// Global CMVN for a streamed cache: load the `.normstats` sidecar if present, else compute it
+/// in one O(1)-memory pass over the on-disk frames and save it for reuse.
+fn load_or_compute_cmvn(path: &Path, n_mels: usize, clips: &[ClipRef]) -> Result<(Vec<f32>, Vec<f32>)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let sidecar = path.with_extension("normstats");
+    let sc = sidecar.to_string_lossy();
+    if let Some((m, i)) = load_cmvn(&sc) {
+        if m.len() == n_mels {
+            return Ok((m, i));
+        }
+    }
+    eprintln!("  computing global CMVN (one streaming pass over frames)…");
+    let (mut sum, mut sq) = (vec![0f64; n_mels], vec![0f64; n_mels]);
+    let mut nf = 0u64;
+    let mut f = std::fs::File::open(path)?;
+    for c in clips {
+        f.seek(SeekFrom::Start(c.frame_off))?;
+        let mut buf = vec![0u8; c.n_frames * c.dim * 4];
+        f.read_exact(&mut buf)?;
+        for row in buf.chunks_exact(c.dim * 4) {
+            for (j, b) in row.chunks_exact(4).enumerate().take(n_mels) {
+                let x = f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64;
+                sum[j] += x;
+                sq[j] += x * x;
+            }
+            nf += 1;
+        }
+    }
+    let nf = nf.max(1) as f64;
+    let mean: Vec<f32> = (0..n_mels).map(|j| (sum[j] / nf) as f32).collect();
+    let inv: Vec<f32> = (0..n_mels)
+        .map(|j| {
+            let var = (sq[j] / nf) - (sum[j] / nf).powi(2);
+            (1.0 / (var.max(1e-8)).sqrt()) as f32
+        })
+        .collect();
+    let _ = save_cmvn(&sc, &mean, &inv);
+    Ok((mean, inv))
 }
 
 /// Global per-channel CMVN stats over every frame in `examples`: `(mean, inv_std)`.

@@ -1353,55 +1353,48 @@ fn main() -> anyhow::Result<()> {
 
     // Build the training set: real (audio,text) clips from a manifest, else a synthetic
     // smoke batch. Each entry is (logmel tensor [T,n_mels], CTC label ids).
+    // Manifest path: a streaming FeatStore — frames stay on disk and are read one batch at a
+    // time (O(batch) RAM, and the dataset never sits resident on the GPU, which is what capped
+    // batch size). Synthetic path: a tiny resident set (below).
+    let mut store: Option<dataset::FeatStore> = None;
+    let mut train_idx: Vec<usize> = Vec::new();
     let train_set: Vec<(Tensor, Vec<usize>, String)> = if let Some(m) = &manifest {
-        println!("\ndata: manifest {m} ({} mels, cmvn={use_cmvn})", fe.n_mels);
-        let mut exs = dataset::load_examples_cached(m, &fe)?;
-        if exs.is_empty() {
+        println!("\ndata: manifest {m} ({} mels, cmvn={use_cmvn}, streaming)", fe.n_mels);
+        let s = dataset::FeatStore::open(m, &fe, use_cmvn)?;
+        if s.clips.is_empty() {
             anyhow::bail!("no usable examples in {m}");
         }
-        if max_frames != usize::MAX {
-            let before = exs.len();
-            exs.retain(|e| e.frames.len() <= max_frames);
-            println!("  kept {}/{before} clips ≤ {max_frames} frames", exs.len());
-        }
-        // After frame stacking the logits run at T/S, and CTC needs T/S ≥ target length (+
-        // adjacent-repeat blanks), else the alignment is impossible (inf loss). Drop the few
-        // clips that violate it (long transcript, short audio).
-        if cfg.subsample > 1 {
-            let before = exs.len();
-            exs.retain(|e| {
-                let repeats = e.labels.windows(2).filter(|w| w[0] == w[1]).count();
-                e.frames.len() / cfg.subsample >= e.labels.len() + repeats
-            });
-            if exs.len() < before {
-                println!("  kept {}/{before} clips with T/{} ≥ target length", exs.len(), cfg.subsample);
+        // Keep clips ≤ max_frames, and (for subsampling) those with T/S ≥ target length —
+        // else CTC alignment is impossible (inf loss). Filter indices only; no frames loaded.
+        let before = s.clips.len();
+        for (i, c) in s.clips.iter().enumerate() {
+            if c.n_frames > max_frames {
+                continue;
             }
+            if cfg.subsample > 1 {
+                let repeats = c.labels.windows(2).filter(|w| w[0] == w[1]).count();
+                if c.n_frames / cfg.subsample < c.labels.len() + repeats {
+                    continue;
+                }
+            }
+            train_idx.push(i);
         }
-        let frames: usize = exs.iter().map(|e| e.frames.len()).sum();
+        let kept_frames: usize = train_idx.iter().map(|&i| s.clips[i].n_frames).sum();
         println!(
-            "  {} clips, {frames} frames ({:.1}s of audio)",
-            exs.len(),
-            frames as f32 * 0.01
+            "  kept {}/{before} clips ({:.1}h) after max-frames/CTC filters",
+            train_idx.len(),
+            kept_frames as f64 / 100.0 / 3600.0
         );
         if use_cmvn {
-            // Global per-channel mean/inv-std over the training set; applied here and
-            // saved next to the checkpoint so (streaming) inference normalizes identically.
-            let (mean, inv) = dataset::compute_cmvn(&exs, fe.n_mels);
-            dataset::apply_cmvn(&mut exs, &mean, &inv);
+            // Global CMVN (computed once over the corpus); saved next to the checkpoint so
+            // streaming inference normalizes identically.
             if let Some(p) = &save_path {
-                dataset::save_cmvn(&format!("{p}.norm"), &mean, &inv)?;
+                dataset::save_cmvn(&format!("{p}.norm"), &s.mean, &s.inv)?;
             }
-            cmvn = Some((mean, inv));
+            cmvn = Some((s.mean.clone(), s.inv.clone()));
         }
-        exs.iter()
-            .map(|e| {
-                Ok((
-                    frames_to_tensor(&e.frames, &dev)?,
-                    e.labels.clone(),
-                    e.text.clone(),
-                ))
-            })
-            .collect::<anyhow::Result<_>>()?
+        store = Some(s);
+        Vec::new() // the corpus loop reads from `store`, not this resident vec
     } else {
         println!("\nno --manifest: synthetic smoke batch (random logmel → fixed targets)");
         let targets: Vec<Vec<usize>> =
@@ -1427,6 +1420,9 @@ fn main() -> anyhow::Result<()> {
 
     if manifest.is_some() {
         // ---- Corpus training: minibatched SGD over epochs, shuffled each epoch ----
+        let store = store.as_ref().expect("manifest path builds the FeatStore");
+        // Eval set is small (held-out dev) — load resident on CPU, normalized with the train
+        // CMVN. eval_cer_f32 reloads the f32 model and pulls frames to host, so CPU is fine.
         let eval_set: Vec<(Tensor, Vec<usize>, String)> = match &eval_manifest {
             Some(m) => {
                 let mut exs = dataset::load_examples_cached(m, &fe)?;
@@ -1437,7 +1433,7 @@ fn main() -> anyhow::Result<()> {
                 exs.iter()
                     .map(|e| {
                         Ok((
-                            frames_to_tensor(&e.frames, &dev)?,
+                            frames_to_tensor(&e.frames, &Device::Cpu)?,
                             e.labels.clone(),
                             e.text.clone(),
                         ))
@@ -1446,12 +1442,12 @@ fn main() -> anyhow::Result<()> {
             }
             None => Vec::new(),
         };
-        let n = train_set.len();
+        let n = train_idx.len();
         let batch = batch.clamp(1, n);
-        // Length-bucketed batches: sort by clip length so each batch pads little, then
-        // shuffle batch order each epoch.
-        let mut by_len: Vec<usize> = (0..n).collect();
-        by_len.sort_by_key(|&i| train_set[i].0.dim(0).unwrap_or(0));
+        // Length-bucketed batches over the kept clip indices: sort by clip length so each batch
+        // pads little, then shuffle batch order each epoch. Entries are store clip indices.
+        let mut by_len: Vec<usize> = train_idx.clone();
+        by_len.sort_by_key(|&i| store.clips[i].n_frames);
         let batches: Vec<Vec<usize>> = by_len.chunks(batch).map(|c| c.to_vec()).collect();
         println!(
             "\ntraining: {epochs} epoch(s), {} batches × ≤{batch} clips, lr={lr}",
@@ -1486,19 +1482,18 @@ fn main() -> anyhow::Result<()> {
                 let p = now();
                 // Collate: (SpecAugment per clip,) right-pad to the batch's max length,
                 // stack → [B, Tmax, n_mels]. Causal scan ⇒ padding never affects valid frames.
-                let tmax = chunk
-                    .iter()
-                    .map(|&ci| train_set[ci].0.dim(0).unwrap_or(0))
-                    .max()
-                    .unwrap_or(0);
+                let tmax = chunk.iter().map(|&ci| store.clips[ci].n_frames).max().unwrap_or(0);
                 let mut padded = Vec::with_capacity(chunk.len());
                 let mut lens = Vec::with_capacity(chunk.len());
                 for &ci in chunk {
-                    let x0 = &train_set[ci].0;
+                    // Read this clip's frames from disk (CMVN applied), build the tensor on CPU,
+                    // SpecAugment, pad. The batch is moved to the GPU once, below.
+                    let frames = store.frames_cmvn(ci)?;
+                    let x0 = frames_to_tensor(&frames, &Device::Cpu)?;
                     let x = if specaug {
-                        spec_augment(x0, &mut aug_rng)?
+                        spec_augment(&x0, &mut aug_rng)?
                     } else {
-                        x0.clone()
+                        x0
                     };
                     let tt = x.dim(0)?;
                     // After frame stacking the logits run at T/S, so the CTC valid length is too.
@@ -1509,7 +1504,7 @@ fn main() -> anyhow::Result<()> {
                         x
                     });
                 }
-                let xb = Tensor::stack(&padded, 0)?; // [B, Tmax, n_mels]
+                let xb = Tensor::stack(&padded, 0)?.to_device(&dev)?; // [B, Tmax, n_mels] → GPU
                 if profile {
                     ms_col += p.elapsed().as_secs_f64() * 1e3;
                 }
@@ -1521,7 +1516,7 @@ fn main() -> anyhow::Result<()> {
                 }
                 let p = now();
                 let targets: Vec<Vec<usize>> =
-                    chunk.iter().map(|&ci| train_set[ci].1.clone()).collect();
+                    chunk.iter().map(|&ci| store.clips[ci].labels.clone()).collect();
                 // CTC loss. Default: fully on-device (candle ops, autograd backward) so the
                 // step never leaves the GPU. --cpu-ctc falls back to the host forward-backward
                 // (CtcBatchOp) — kept for A/B, but it round-trips logits across the bridge.
@@ -1604,12 +1599,14 @@ fn main() -> anyhow::Result<()> {
         if let Some(p) = &save_path {
             println!("✅ checkpoint saved → {p} (run it: `vocalize --model {p} <audio>`)");
         }
-        for (x, _, text) in train_set.iter().take(3) {
-            let hyp: String = greedy_collapse(&model.forward(x)?.to_vec2::<f32>()?)
+        for &ci in train_idx.iter().take(3) {
+            let frames = store.frames_cmvn(ci)?;
+            let x = frames_to_tensor(&frames, &dev)?;
+            let hyp: String = greedy_collapse(&model.forward(&x)?.to_vec2::<f32>()?)
                 .iter()
                 .filter_map(|&i| vocalize::decode::idx_to_char(i))
                 .collect();
-            println!("  train sample: {text:?} → {hyp:?}");
+            println!("  train sample: {:?} → {hyp:?}", store.clips[ci].text);
         }
         return Ok(());
     }
