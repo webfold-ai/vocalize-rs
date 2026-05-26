@@ -197,6 +197,29 @@ fn fused_scan(a: &Tensor, u: &Tensor) -> Result<Tensor> {
     a.contiguous()?.apply_op2(&u.contiguous()?, ScanOp)
 }
 
+/// Frame-stacking subsampler: group every `s` consecutive frames along time into one vector,
+/// so `[..,T,M] → [..,T/s, s·M]` (the trailing `T mod s` frames are dropped). Pure reshape (no
+/// params, deterministic), so the f32 inference path reproduces it exactly. `s = 1` is identity.
+fn stack_frames(x: &Tensor, s: usize) -> Result<Tensor> {
+    if s <= 1 {
+        return Ok(x.clone());
+    }
+    let dims = x.dims().to_vec();
+    match dims.len() {
+        2 => {
+            let (t, m) = (dims[0], dims[1]);
+            let t2 = (t / s) * s;
+            x.narrow(0, 0, t2)?.reshape((t2 / s, s * m))
+        }
+        3 => {
+            let (b, t, m) = (dims[0], dims[1], dims[2]);
+            let t2 = (t / s) * s;
+            x.narrow(1, 0, t2)?.reshape((b, t2 / s, s * m))
+        }
+        n => candle_core::bail!("stack_frames: expected rank 2 or 3, got {n}"),
+    }
+}
+
 /// Memory-frugal cumulative sum over the time axis (dim 1) of a `[B,T,P]` tensor, in chunks
 /// of `L`. candle's `cumsum` materializes a full `[T,T]` triangular matrix and matmuls by it —
 /// for T≈1400 that OOMs an 8GB GPU (it's how the first rotor run died). Blocked scan instead:
@@ -484,24 +507,24 @@ fn check_chunked(dev: &Device) -> anyhow::Result<()> {
 /// on the same input. If this passes, what `bin/train` optimizes is what the runtime runs.
 fn logit_match(dev: &Device) -> anyhow::Result<()> {
     use vocalize::model::AcousticModel;
-    let fe = MelFrontend::new_16k();
-    // Shared input fed to both backends.
     let t = 16usize;
-    let frames: Vec<Vec<f32>> = (0..t)
-        .map(|i| {
-            (0..fe.n_mels)
-                .map(|j| ((i * 7 + j) as f32 * 0.013).sin() * 0.5)
-                .collect()
-        })
-        .collect();
-    let x = frames_to_tensor(&frames, dev)?;
 
-    println!("logit-match: candle (train) vs hand-rolled model.rs (infer), both mixers");
-    // Gate BOTH temporal mixers: diagonal SSM and the rotor. Each builds a candle model,
-    // saves it, reloads via the f32 inference path, and compares logits on the same input.
-    for rotor in [false, true] {
-        let mut cfg = Config::small(fe.n_mels, true);
+    println!("logit-match: candle (train) vs hand-rolled model.rs (infer)");
+    // Gate every architectural variant: diagonal SSM, rotor, and frame-stacking subsampling.
+    // Each builds a candle model, saves it, reloads via the f32 inference path, compares logits.
+    // (label, rotor, subsample, n_mels)
+    for (label, rotor, subsample, n_mels) in [
+        ("diagonal    ", false, 1usize, 40usize),
+        ("rotor       ", true, 1, 40),
+        ("subsample×4 ", false, 4, 80),
+    ] {
+        let frames: Vec<Vec<f32>> = (0..t)
+            .map(|i| (0..n_mels).map(|j| ((i * 7 + j) as f32 * 0.013).sin() * 0.5).collect())
+            .collect();
+        let x = frames_to_tensor(&frames, dev)?;
+        let mut cfg = Config::small(n_mels, true);
         cfg.rotor = rotor;
+        cfg.subsample = subsample;
         let varmap = VarMap::new();
         let vb = VarBuilder::from_varmap(&varmap, candle_core::DType::F32, dev);
         let model = Model::new(&cfg, vb)?;
@@ -519,13 +542,12 @@ fn logit_match(dev: &Device) -> anyhow::Result<()> {
                 max_abs = max_abs.max((c - h).abs());
             }
         }
-        let mixer = if rotor { "rotor   " } else { "diagonal" };
-        println!("  [{mixer}] T={t}, vocab={} → max |Δlogit| = {max_abs:.2e}", cfg.vocab);
+        println!("  [{label}] T={t}→{}, vocab={} → max |Δlogit| = {max_abs:.2e}", candle_logits.len(), cfg.vocab);
         if max_abs >= 1e-3 {
-            anyhow::bail!("[{mixer}] logit mismatch {max_abs:.3e} ≥ 1e-3 — inference math diverges from training");
+            anyhow::bail!("[{label}] logit mismatch {max_abs:.3e} ≥ 1e-3 — inference math diverges from training");
         }
     }
-    println!("✅ train ≡ infer: the runtime model reproduces the trained model's logits (both mixers).");
+    println!("✅ train ≡ infer: the runtime model reproduces the trained model's logits (all variants).");
     Ok(())
 }
 
@@ -907,6 +929,7 @@ struct Config {
     vocab: usize,
     fused_scan: bool,
     rotor: bool, // temporal mixer: rotor (input-selective) vs diagonal SSM (fixed decay)
+    subsample: usize, // frame-stacking factor S: stack S mel frames → 1, so blocks see T/S
 }
 impl Config {
     /// `n_mels` is taken from the live `dsp` frontend so train and inference agree.
@@ -919,6 +942,7 @@ impl Config {
             vocab: VOCAB,
             fused_scan,
             rotor: false,
+            subsample: 1,
         }
     }
 }
@@ -973,25 +997,33 @@ impl Block {
 
 }
 
-/// logmel → in_proj → N blocks → CTC head.
+/// logmel → [stack S frames] → in_proj → N blocks → CTC head.
 struct Model {
     in_proj: Linear,
     blocks: Vec<Block>,
     head: Linear,
+    subsample: usize,
 }
 
 impl Model {
     fn new(cfg: &Config, vb: VarBuilder) -> Result<Self> {
-        let in_proj = candle_nn::linear(cfg.n_mels, cfg.d, vb.pp("in_proj"))?;
+        // Frame stacking: the in_proj sees S·n_mels (S consecutive mel frames) and the blocks
+        // run at T/S — 4× fewer frames = 4× less activation memory (lets d=384 fit long clips)
+        // plus local context, the conv-subsample stem's cheap cousin.
+        let in_proj = candle_nn::linear(cfg.subsample * cfg.n_mels, cfg.d, vb.pp("in_proj"))?;
         let mut blocks = Vec::with_capacity(cfg.layers);
         for i in 0..cfg.layers {
             blocks.push(Block::new(cfg, vb.pp(format!("block{i}")))?);
         }
         let head = candle_nn::linear(cfg.d, cfg.vocab, vb.pp("head"))?;
+        // Persist the subsample factor as a constant tensor (unused in the graph → never
+        // gradient-updated) so the f32 inference path recovers it from the checkpoint.
+        let _ = vb.get_with_hints(1, "meta_subsample", candle_nn::Init::Const(cfg.subsample as f64))?;
         Ok(Self {
             in_proj,
             blocks,
             head,
+            subsample: cfg.subsample,
         })
     }
 
@@ -1032,7 +1064,10 @@ impl Backend for CandleBackend<'_> {
         self.m.blocks.len()
     }
     fn in_proj(&mut self, x: &Tensor) -> anyhow::Result<Tensor> {
-        Ok(self.m.in_proj.forward(x)?)
+        // Frame stacking: group S consecutive mel frames into one S·M vector, so the blocks
+        // run at T/S. Deterministic reshape (no params) — the f32 path stacks identically.
+        let x = stack_frames(x, self.m.subsample)?;
+        Ok(self.m.in_proj.forward(&x)?)
     }
     fn head(&mut self, x: &Tensor) -> anyhow::Result<Tensor> {
         Ok(self.m.head.forward(x)?)
@@ -1176,9 +1211,15 @@ fn main() -> anyhow::Result<()> {
         return reservoir(&dev, &args);
     }
 
+    // Frame-stacking subsampler (--subsample S) + mel resolution (--mels M): the conv-arch's
+    // cheap cousin. Stacking S frames runs the blocks at T/S (4× less memory → d=384 fits long
+    // clips), and 80 mels gives Whisper-style spectral resolution. Default 1/40 = legacy.
+    let subsample: usize = arg_val("--subsample").and_then(|s| s.parse().ok()).unwrap_or(1);
+    let n_mels: usize = arg_val("--mels").and_then(|s| s.parse().ok()).unwrap_or(40);
     // n_mels comes from the real frontend so train ≡ inference features.
-    let fe = MelFrontend::new_16k();
+    let fe = MelFrontend::new_16k_mels(n_mels);
     let mut cfg = Config::small(fe.n_mels, fused);
+    cfg.subsample = subsample;
     // Temporal mixer: --rotor swaps the fixed-decay diagonal SSM for the input-selective
     // rotor (ψ_t = R(θ_t)ψ_{t-1} + u_t). Adds one [d/2,d] angle generator per block.
     cfg.rotor = args.iter().any(|a| a == "--rotor");
@@ -1238,6 +1279,19 @@ fn main() -> anyhow::Result<()> {
             let before = exs.len();
             exs.retain(|e| e.frames.len() <= max_frames);
             println!("  kept {}/{before} clips ≤ {max_frames} frames", exs.len());
+        }
+        // After frame stacking the logits run at T/S, and CTC needs T/S ≥ target length (+
+        // adjacent-repeat blanks), else the alignment is impossible (inf loss). Drop the few
+        // clips that violate it (long transcript, short audio).
+        if cfg.subsample > 1 {
+            let before = exs.len();
+            exs.retain(|e| {
+                let repeats = e.labels.windows(2).filter(|w| w[0] == w[1]).count();
+                e.frames.len() / cfg.subsample >= e.labels.len() + repeats
+            });
+            if exs.len() < before {
+                println!("  kept {}/{before} clips with T/{} ≥ target length", exs.len(), cfg.subsample);
+            }
         }
         let frames: usize = exs.iter().map(|e| e.frames.len()).sum();
         println!(
@@ -1363,7 +1417,8 @@ fn main() -> anyhow::Result<()> {
                         x0.clone()
                     };
                     let tt = x.dim(0)?;
-                    lens.push(tt);
+                    // After frame stacking the logits run at T/S, so the CTC valid length is too.
+                    lens.push(tt / cfg.subsample.max(1));
                     padded.push(if tt < tmax {
                         x.pad_with_zeros(0, 0, tmax - tt)?
                     } else {

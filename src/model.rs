@@ -223,6 +223,7 @@ pub struct Config {
     pub layers: usize,
     pub mlp_mult: usize,
     pub vocab: usize,
+    pub subsample: usize, // frame-stacking factor (1 = none); blocks run at T/subsample
 }
 impl Config {
     pub fn small(n_mels: usize) -> Self {
@@ -232,8 +233,29 @@ impl Config {
             layers: 6,
             mlp_mult: 4,
             vocab: VOCAB,
+            subsample: 1,
         }
     }
+}
+
+/// Frame-stacking subsampler (f32 mirror of `bin/train::stack_frames`): group `s` consecutive
+/// frames into one `s·M` vector → `T/s` rows. Deterministic, so train ≡ infer. `s = 1` is identity.
+fn stack_frames(x: &[Vec<f32>], s: usize) -> Vec<Vec<f32>> {
+    if s <= 1 || x.is_empty() {
+        return x.to_vec();
+    }
+    let m = x[0].len();
+    let t2 = (x.len() / s) * s;
+    (0..t2)
+        .step_by(s)
+        .map(|i| {
+            let mut row = Vec::with_capacity(s * m);
+            for j in 0..s {
+                row.extend_from_slice(&x[i + j]);
+            }
+            row
+        })
+        .collect()
 }
 
 /// One Conformer-flavored block: a diagonal-SSM sub-layer and an MLP sub-layer, each
@@ -278,7 +300,8 @@ impl Backend for F32Backend<'_> {
         self.m.blocks.len()
     }
     fn in_proj(&mut self, x: &Self::T) -> Result<Self::T> {
-        Ok(self.m.in_proj.apply(x))
+        let xs = stack_frames(x, self.m.cfg.subsample);
+        Ok(self.m.in_proj.apply(&xs))
     }
     fn head(&mut self, x: &Self::T) -> Result<Self::T> {
         Ok(self.m.head.apply(x))
@@ -333,7 +356,7 @@ impl AcousticModel {
     /// Random-initialised model of the given config (gibberish output until trained).
     pub fn random(cfg: Config, seed: u64) -> Self {
         let mut rng = Lcg::new(seed);
-        let in_proj = Affine::random(cfg.n_mels, cfg.d, &mut rng);
+        let in_proj = Affine::random(cfg.subsample.max(1) * cfg.n_mels, cfg.d, &mut rng);
         let blocks = (0..cfg.layers)
             .map(|_| Block::random(&cfg, &mut rng))
             .collect();
@@ -386,11 +409,16 @@ impl AcousticModel {
             Ok(Normalize { w, b, eps: 1e-5 })
         };
 
-        // Infer config from shapes: in_proj.weight [d, n_mels], head.weight [vocab, d],
+        // Infer config from shapes: in_proj.weight [d, subsample·n_mels], head.weight [vocab, d],
         // block0.mlp1.weight [mlp_mult·d, d]; #blocks from block{i}.ln1 presence. The temporal
         // mixer is the rotor when block0.theta_gen is present, else the diagonal SSM (decay).
+        // The frame-stacking factor is stored as the constant tensor `meta_subsample` (1 if absent).
         let (ipw, _) = get("in_proj.weight")?;
-        let (d, n_mels) = (ipw[0], ipw[1]);
+        let subsample = get("meta_subsample")
+            .ok()
+            .and_then(|(_, v)| v.first().map(|&f| (f.round() as usize).max(1)))
+            .unwrap_or(1);
+        let (d, n_mels) = (ipw[0], ipw[1] / subsample);
         let (hw, _) = get("head.weight")?;
         let vocab = hw[0];
         let (m1w, _) = get("block0.mlp1.weight")?;
@@ -409,6 +437,7 @@ impl AcousticModel {
             layers,
             mlp_mult,
             vocab,
+            subsample,
         };
 
         let in_proj = affine("in_proj")?;
