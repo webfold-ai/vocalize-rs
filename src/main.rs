@@ -1,18 +1,16 @@
 //! vocalize CLI.
 //!
-//!   cargo run --release                         # Whisper transcribes samples/jfk.wav
-//!   cargo run --release -- speech.flac           # any audio (flac/mp3/ogg/wav → 16 kHz)
-//!   cargo run --release -- --mic                 # live dictation (Whisper)
-//!   cargo run --release -- --model m.safetensors speech.wav   # our trained SSM (file)
-//!   cargo run --release -- --model m.safetensors --mic        # our SSM, streaming
+//!   cargo run --release -- speech.flac                        # any audio (flac/mp3/ogg/wav → 16 kHz)
+//!   cargo run --release -- --mic                              # live dictation (streaming)
+//!   cargo run --release -- --model m.safetensors speech.wav   # explicit checkpoint (file, batch)
+//!   cargo run --release -- --model m.safetensors --mic        # explicit checkpoint, streaming
 //!
-//! With `--model <ckpt>` it runs the project's own trained SSM (streaming for `--mic`,
-//! batch for files); without it, Whisper (tiny.en). Whisper dir defaults to
-//! ./models/whisper-tiny.en, override with $VOCALIZE_MODEL.
+//! Runs the sovereign rotor SSM (candle/whisper removed). The checkpoint comes from `--model`,
+//! else $VOCALIZE_MODEL, defaulting to models/rotor.safetensors. Streaming for `--mic`, batch for files.
 
 use std::time::Instant;
 use vocalize::audio;
-use vocalize::engine::{AcousticEngine, SsmStreamingEngine, SttEngine, WhisperEngine};
+use vocalize::engine::{AcousticEngine, SsmStreamingEngine, SttEngine};
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -35,18 +33,15 @@ fn main() -> anyhow::Result<()> {
     }
 
     let t_load = Instant::now();
-    let mut eng: Box<dyn SttEngine> = if let Some(ckpt) = &model_ckpt {
-        println!("Model:  custom SSM checkpoint {ckpt}");
-        if mic {
-            Box::new(SsmStreamingEngine::load(ckpt)?)
-        } else {
-            Box::new(AcousticEngine::load(ckpt)?)
-        }
+    // Sovereign rotor SSM is the only ASR (candle/whisper removed). `--model` picks the checkpoint;
+    // else $VOCALIZE_MODEL, defaulting to models/rotor.safetensors. Streaming for --mic, batch for files.
+    let ckpt = model_ckpt
+        .unwrap_or_else(|| std::env::var("VOCALIZE_MODEL").unwrap_or_else(|_| "models/rotor.safetensors".to_string()));
+    println!("Model:  rotor SSM {ckpt}");
+    let mut eng: Box<dyn SttEngine> = if mic {
+        Box::new(SsmStreamingEngine::load(&ckpt)?)
     } else {
-        let dir = std::env::var("VOCALIZE_MODEL")
-            .unwrap_or_else(|_| "models/whisper-tiny.en".to_string());
-        println!("Model:  whisper {dir}");
-        Box::new(WhisperEngine::load(&dir)?)
+        Box::new(AcousticEngine::load(&ckpt)?)
     };
     println!(
         "Loaded model in {:.0} ms.",

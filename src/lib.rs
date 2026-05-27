@@ -23,4 +23,3 @@ pub mod model;
 pub mod rotor;
 pub mod scan;
 pub mod streaming;
-pub mod whisper;

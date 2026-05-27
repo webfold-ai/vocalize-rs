@@ -3,8 +3,6 @@
 use crate::decode::idx_to_char;
 use crate::dsp::MelFrontend;
 use crate::model::{ctc_greedy_decode, AcousticModel, Config, StreamState};
-use crate::whisper::Whisper;
-use std::path::Path;
 
 /// A streaming STT engine: feed audio chunks, get an evolving transcript.
 pub trait SttEngine {
@@ -237,40 +235,5 @@ mod tests {
             e.finalize()
         };
         assert_eq!(run(1600), run(317), "decode changed with chunk size");
-    }
-}
-
-/// Real transcription: buffers audio, runs Whisper (tiny.en, pure-Rust Candle) on
-/// finalize. Whisper is windowed (≤30 s), so there is no cheap per-chunk partial;
-/// `push_audio` just accumulates and `finalize` decodes the whole utterance.
-pub struct WhisperEngine {
-    model: Whisper,
-    buf: Vec<f32>,
-}
-
-impl WhisperEngine {
-    pub fn load(dir: impl AsRef<Path>) -> anyhow::Result<Self> {
-        Ok(Self {
-            model: Whisper::load(dir)?,
-            buf: Vec::new(),
-        })
-    }
-}
-
-impl SttEngine for WhisperEngine {
-    fn push_audio(&mut self, samples: &[f32]) -> String {
-        self.buf.extend_from_slice(samples);
-        String::new()
-    }
-    fn finalize(&mut self) -> String {
-        let text = match self.model.transcribe(&self.buf) {
-            Ok(t) => t,
-            Err(e) => format!("[transcribe error: {e}]"),
-        };
-        self.buf.clear();
-        text
-    }
-    fn reset(&mut self) {
-        self.buf.clear();
     }
 }
