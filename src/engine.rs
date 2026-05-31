@@ -352,11 +352,24 @@ impl SttEngine for WhisperRotorEngine {
 
 // ── parakeet TDT-CTC-110M (CTC path) behind the SttEngine trait ─────────────
 
+/// Which parakeet decoder head to use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParakeetDecoder {
+    /// TDT (token-and-duration transducer) — prediction LSTM + joint network.
+    /// Higher quality (fixes CTC's double-emit artifacts; cleaner casing/punct);
+    /// ~130 ms decode overhead on the 11 s JFK clip.
+    Tdt,
+    /// CTC greedy — single argmax + collapse. Cheaper but lower quality
+    /// (e.g. CTC emits "askk" where TDT emits "ask" on JFK).
+    Ctc,
+}
+
 /// NVIDIA's parakeet-tdt_ctc-110m on the same INT8+AVX-VNNI+Rayon substrate as
-/// `WhisperRotorEngine`. Ships the CTC decoder path today (greedy collapse);
-/// the TDT decoder (prediction LSTM + joint network + autoregressive emit) is
-/// a separate addition. Punctuation/casing quality is noticeably better than
-/// whisper-tiny.en's; encoder cost scales with parameter count (~3× tiny.en).
+/// `WhisperRotorEngine`. Default decoder is the TDT head (prediction LSTM +
+/// joint network + duration-aware emit); the CTC head is available via
+/// `with_decoder(ParakeetDecoder::Ctc)`. Punctuation/casing quality is
+/// noticeably better than whisper-tiny.en's; encoder cost scales with
+/// parameter count (~3× tiny.en).
 ///
 /// Like `WhisperRotorEngine`, `push_audio` accumulates samples; `finalize`
 /// runs the full pipeline. Single-utterance granularity — there is no
@@ -366,13 +379,14 @@ pub struct ParakeetEngine {
     model: crate::parakeet::Parakeet,
     vocab: crate::parakeet::ParakeetVocab,
     buf: Vec<f32>,
+    decoder: ParakeetDecoder,
 }
 
 impl ParakeetEngine {
     /// Load from a directory containing `model.safetensors` and `vocab.txt`.
     /// Defaults assume `models/parakeet-tdt-ctc-110m/`. AVX-VNNI re-encoding
     /// happens inside the loader for every INT8 affine; no second `use_vnni`
-    /// pass needed.
+    /// pass needed. Default decoder is TDT.
     pub fn load_from_dir(model_dir: &str) -> anyhow::Result<Self> {
         let model =
             crate::parakeet::Parakeet::load(&format!("{model_dir}/model.safetensors"))?;
@@ -381,7 +395,14 @@ impl ParakeetEngine {
             model,
             vocab,
             buf: Vec::new(),
+            decoder: ParakeetDecoder::Tdt,
         })
+    }
+
+    /// Swap the decoder head. Both share the same encoder.
+    pub fn with_decoder(mut self, decoder: ParakeetDecoder) -> Self {
+        self.decoder = decoder;
+        self
     }
 }
 
@@ -411,21 +432,30 @@ impl SttEngine for ParakeetEngine {
         let dt_enc = t.elapsed();
 
         let t = std::time::Instant::now();
-        let logits = self.model.ctc.proj.apply(&enc);
-        let tokens = crate::parakeet::ctc_greedy_decode(&logits, self.model.cfg.blank_id);
-        let text = self.vocab.decode(&tokens);
-        let dt_ctc = t.elapsed();
+        let (text, dec_label) = match self.decoder {
+            ParakeetDecoder::Tdt => {
+                let tokens = crate::parakeet::tdt_greedy_decode(&self.model, &enc);
+                (self.vocab.decode(&tokens), "tdt")
+            }
+            ParakeetDecoder::Ctc => {
+                let logits = self.model.ctc.proj.apply(&enc);
+                let tokens = crate::parakeet::ctc_greedy_decode(&logits, self.model.cfg.blank_id);
+                (self.vocab.decode(&tokens), "ctc")
+            }
+        };
+        let dt_dec = t.elapsed();
 
         if profile {
-            let total = dt_mel + dt_enc + dt_ctc;
+            let total = dt_mel + dt_enc + dt_dec;
             let pct = |x: std::time::Duration| {
                 100.0 * x.as_secs_f32() / total.as_secs_f32().max(1e-9)
             };
             eprintln!(
-                "    [finalize stages] mel {:>6.1} ms ({:>4.1}%) · encoder {:>6.1} ms ({:>4.1}%) · ctc {:>6.1} ms ({:>4.1}%)",
+                "    [finalize stages] mel {:>6.1} ms ({:>4.1}%) · encoder {:>6.1} ms ({:>4.1}%) · {} {:>6.1} ms ({:>4.1}%)",
                 dt_mel.as_secs_f32() * 1e3, pct(dt_mel),
                 dt_enc.as_secs_f32() * 1e3, pct(dt_enc),
-                dt_ctc.as_secs_f32() * 1e3, pct(dt_ctc),
+                dec_label,
+                dt_dec.as_secs_f32() * 1e3, pct(dt_dec),
             );
         }
         text

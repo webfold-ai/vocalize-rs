@@ -26,9 +26,11 @@ fn main() -> anyhow::Result<()> {
     let whisper_dir = arg_val("--whisper-dir")
         .unwrap_or_else(|| "models/whisper-tiny.en".to_string());
     // `--parakeet` swaps to NVIDIA's parakeet-tdt_ctc-110m on the same
-    // INT8+AVX-VNNI substrate; CTC decoder path (TDT decoder pending). Better
-    // punctuation/casing than whisper-tiny.en; ~3× the encoder cost.
-    let use_parakeet = args.iter().any(|a| a == "--parakeet");
+    // INT8+AVX-VNNI substrate. Default decoder is TDT (better casing/punct,
+    // no double-emit artifacts); `--parakeet-ctc` opts into the cheaper CTC
+    // head. Either way, ~3× the encoder cost of whisper-tiny.en.
+    let use_parakeet = args.iter().any(|a| a == "--parakeet" || a == "--parakeet-ctc");
+    let parakeet_use_ctc = args.iter().any(|a| a == "--parakeet-ctc");
     let parakeet_dir = arg_val("--parakeet-dir")
         .unwrap_or_else(|| "models/parakeet-tdt-ctc-110m".to_string());
     let stream_bench_ms: Option<usize> = arg_val("--stream-bench").and_then(|s| s.parse().ok());
@@ -69,6 +71,7 @@ fn main() -> anyhow::Result<()> {
         model_ckpt: Option<String>,
         whisper_dir: String,
         parakeet_dir: String,
+        parakeet_use_ctc: bool,
         streaming: bool, // mic or stream-bench → streaming engine variant
         _phantom: std::marker::PhantomData<&'a ()>,
     }
@@ -82,12 +85,24 @@ fn main() -> anyhow::Result<()> {
             as Box<dyn SttEngine>)
     });
     engines.insert("parakeet", |ctx| {
-        // NVIDIA's parakeet-tdt_ctc-110m on the same substrate (INT8+VNNI+Rayon),
-        // CTC decoder path. 110 M params, ~3× the wall of whisper-tiny.en, but
-        // with NeMo-quality punctuation/casing out of the box.
-        println!("Model:  parakeet-tdt_ctc-110m (CTC path) {}", ctx.parakeet_dir);
-        Ok(Box::new(vocalize::engine::ParakeetEngine::load_from_dir(&ctx.parakeet_dir)?)
-            as Box<dyn SttEngine>)
+        // NVIDIA's parakeet-tdt_ctc-110m on the same substrate (INT8+VNNI+Rayon).
+        // Default decoder is TDT (LSTM + duration-aware emit); `--parakeet-ctc`
+        // swaps to the cheaper but lower-quality CTC head.
+        use vocalize::engine::ParakeetDecoder;
+        let decoder = if ctx.parakeet_use_ctc {
+            ParakeetDecoder::Ctc
+        } else {
+            ParakeetDecoder::Tdt
+        };
+        println!(
+            "Model:  parakeet-tdt_ctc-110m ({} path) {}",
+            if ctx.parakeet_use_ctc { "CTC" } else { "TDT" },
+            ctx.parakeet_dir
+        );
+        Ok(Box::new(
+            vocalize::engine::ParakeetEngine::load_from_dir(&ctx.parakeet_dir)?
+                .with_decoder(decoder),
+        ) as Box<dyn SttEngine>)
     });
     engines.insert("rotor-ssm-streaming", |ctx| {
         let ckpt = ctx
@@ -119,6 +134,7 @@ fn main() -> anyhow::Result<()> {
         model_ckpt: model_ckpt.clone(),
         whisper_dir: whisper_dir.clone(),
         parakeet_dir: parakeet_dir.clone(),
+        parakeet_use_ctc,
         streaming: mic || stream_bench_ms.is_some(),
         _phantom: std::marker::PhantomData,
     };
