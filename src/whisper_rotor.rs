@@ -755,6 +755,22 @@ impl WhisperRotor {
     }
 }
 
+impl WhisperRotor {
+    /// One-shot transcription: 16 kHz mono signal → text.  Bundles mel features,
+    /// encoder + autoregressive decoder, and BPE detokenisation.
+    pub fn transcribe(
+        &self,
+        signal_16k_mono: &[f32],
+        mel: &crate::whisper_mel::WhisperMel,
+        bpe: &crate::whisper_bpe::WhisperBpe,
+        max_new_tokens: usize,
+    ) -> String {
+        let feats = mel.logmel(signal_16k_mono);
+        let tokens = self.transcribe_tokens(&feats, max_new_tokens);
+        bpe.decode(&tokens)
+    }
+}
+
 #[inline]
 fn argmax(v: &[f32]) -> u32 {
     let mut best = 0u32;

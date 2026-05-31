@@ -18,6 +18,13 @@ fn main() -> anyhow::Result<()> {
     let arg_val = |k: &str| args.windows(2).find(|w| w[0] == k).map(|w| w[1].clone());
     let model_ckpt = arg_val("--model"); // trained custom-SSM safetensors checkpoint
     let mic = args.iter().any(|a| a == "--mic");
+    // `--whisper-rotor` swaps the engine to the whisper-tiny.en reexpression: HF
+    // weights loaded onto our INT8+AVX2 matmul backbone, pure Rust, no whisper.cpp.
+    // Model directory defaults to models/whisper-tiny.en (must contain
+    // model.safetensors, melfilters.bytes, tokenizer.json).
+    let use_whisper_rotor = args.iter().any(|a| a == "--whisper-rotor");
+    let whisper_dir = arg_val("--whisper-dir")
+        .unwrap_or_else(|| "models/whisper-tiny.en".to_string());
     let stream_bench_ms: Option<usize> = arg_val("--stream-bench").and_then(|s| s.parse().ok());
     // Default mic chunk = 50 ms (≈ 51 ms dictation latency at INT8+AVX2+Rayon; processing is <1 ms).
     // The legacy 200 ms default landed when the rotor SSM forward was ~5000 ms/frame; the streaming
@@ -30,7 +37,7 @@ fn main() -> anyhow::Result<()> {
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
-            "--model" | "--stream-bench" | "--mic-chunk-ms" => i += 2,
+            "--model" | "--stream-bench" | "--mic-chunk-ms" | "--whisper-dir" => i += 2,
             a if a.starts_with("--") => i += 1,
             a => {
                 wav = Some(a.to_string());
@@ -40,15 +47,24 @@ fn main() -> anyhow::Result<()> {
     }
 
     let t_load = Instant::now();
-    // Sovereign rotor SSM is the only ASR (candle/whisper removed). `--model` picks the checkpoint;
-    // else $VOCALIZE_MODEL, defaulting to models/rotor.safetensors. Streaming for --mic, batch for files.
-    let ckpt = model_ckpt
-        .unwrap_or_else(|| std::env::var("VOCALIZE_MODEL").unwrap_or_else(|_| "models/rotor.safetensors".to_string()));
-    println!("Model:  rotor SSM {ckpt}");
-    let mut eng: Box<dyn SttEngine> = if mic || stream_bench_ms.is_some() {
-        Box::new(SsmStreamingEngine::load(&ckpt)?)
+    let mut eng: Box<dyn SttEngine> = if use_whisper_rotor {
+        // whisper-tiny.en's weights running on our rotor INT8+AVX2 matmul backbone.
+        // No whisper.cpp / no candle — pure Rust reexpression. Accuracy matches the
+        // upstream HF weights bit-for-bit on the matrices; the only delta is the
+        // INT8 symmetric quant on Q/K/V/O/fc1/fc2 (~2.1% greedy flips per
+        // [[project-quant-flawstore-tax]]).
+        println!("Model:  whisper-tiny.en (rotor reexpression) {whisper_dir}");
+        Box::new(vocalize::engine::WhisperRotorEngine::load_from_dir(&whisper_dir)?)
     } else {
-        Box::new(AcousticEngine::load(&ckpt)?)
+        // Sovereign rotor SSM. `--model` → $VOCALIZE_MODEL → models/rotor.safetensors.
+        let ckpt = model_ckpt
+            .unwrap_or_else(|| std::env::var("VOCALIZE_MODEL").unwrap_or_else(|_| "models/rotor.safetensors".to_string()));
+        println!("Model:  rotor SSM {ckpt}");
+        if mic || stream_bench_ms.is_some() {
+            Box::new(SsmStreamingEngine::load(&ckpt)?)
+        } else {
+            Box::new(AcousticEngine::load(&ckpt)?)
+        }
     };
     println!(
         "Loaded model in {:.0} ms.",

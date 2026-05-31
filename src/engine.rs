@@ -219,6 +219,56 @@ impl SttEngine for SsmStreamingEngine {
     }
 }
 
+// ── whisper-tiny.en on the rotor backbone, behind the SttEngine trait ───────
+
+/// The whisper-tiny.en reexpression as a streaming engine.  Whisper isn't a
+/// frame-incremental SSM — it's a 30 s encoder-decoder — so streaming here
+/// means: `push_audio` accumulates samples (no inference), `finalize` runs the
+/// full pipeline on the accumulated 16 kHz mono buffer.  For dictation use the
+/// caller does utterance-at-a-time (Enter-to-commit), which is the natural
+/// granularity for whisper anyway.
+pub struct WhisperRotorEngine {
+    model: crate::whisper_rotor::WhisperRotor,
+    mel: crate::whisper_mel::WhisperMel,
+    bpe: crate::whisper_bpe::WhisperBpe,
+    buf: Vec<f32>,
+    max_new_tokens: usize,
+}
+
+impl WhisperRotorEngine {
+    /// Load from a standard whisper-tiny.en directory containing
+    /// `model.safetensors`, `melfilters.bytes`, and `tokenizer.json`.
+    pub fn load_from_dir(model_dir: &str) -> anyhow::Result<Self> {
+        Ok(Self {
+            model: crate::whisper_rotor::WhisperRotor::load(&format!("{model_dir}/model.safetensors"))?,
+            mel: crate::whisper_mel::WhisperMel::load(&format!("{model_dir}/melfilters.bytes"))?,
+            bpe: crate::whisper_bpe::WhisperBpe::load(&format!("{model_dir}/tokenizer.json"))?,
+            buf: Vec::new(),
+            max_new_tokens: 224,
+        })
+    }
+}
+
+impl SttEngine for WhisperRotorEngine {
+    fn push_audio(&mut self, samples: &[f32]) -> String {
+        // Whisper needs the full utterance before encoding — no incremental
+        // partials in this version. We buffer; finalize transcribes.
+        self.buf.extend_from_slice(samples);
+        String::new()
+    }
+    fn finalize(&mut self) -> String {
+        if self.buf.len() < 1_600 {
+            self.buf.clear();
+            return String::new();
+        }
+        let signal = std::mem::take(&mut self.buf);
+        self.model.transcribe(&signal, &self.mel, &self.bpe, self.max_new_tokens)
+    }
+    fn reset(&mut self) {
+        self.buf.clear();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
