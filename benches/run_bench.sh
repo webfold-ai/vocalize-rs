@@ -81,8 +81,16 @@ bench_one() {
 }
 
 # Tools we expect (each has a runner in benches/runners/<name>.sh).
+#
+# Naming:
+#   vocalize-rs              vocalize-rs --whisper-rotor (whisper-tiny.en on our rotor)
+#   vocalize-rs-parakeet     vocalize-rs --parakeet     (parakeet-tdt-ctc-110m, TDT head)
+#   vocalize-rs-parakeet-ctc vocalize-rs --parakeet-ctc (parakeet-tdt-ctc-110m, CTC head)
+#   parakeet                 parakeet.cpp (Frikallo's parakeet.cpp + axiom, reference)
 TOOLS=(
     vocalize-rs
+    vocalize-rs-parakeet
+    vocalize-rs-parakeet-ctc
     whisper.cpp
     candle
     faster-whisper

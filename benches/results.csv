@@ -6,3 +6,6 @@ faster-whisper,2.83,0.257,768.2,241,0.00,"And so my fellow Americans ask not wha
 whisperx,7.23,0.657,1245.8,192,0.00,"And so my fellow Americans ask not what your country can do for you, ask what you can do for your country."
 insanely-fast-whisper,6.85,0.623,1215.3,266,0.00,"And so my fellow Americans ask not what your country can do for you, ask what you can do for your country."
 parakeet,7.25,0.659,533.4,388,0.00,"And so my fellow Americans, ask not what your country can do for you. Ask what you can do for your country."
+vocalize-rs,1.4,0.127,246.6,746,0.00,""" And so my fellow Americans ask not what your country can do for you, ask what you can do for your country."""
+vocalize-rs-parakeet,2.82,0.256,572.4,448,0.00,"""And so my fellow Americans, ask not what your country can do for you. Ask what you can do for your country."""
+vocalize-rs-parakeet-ctc,2.7,0.245,572.2,437,4.55,"""And so, my fellow Americans, askk not what your country can do for you. Ask what you can do for your country."""
