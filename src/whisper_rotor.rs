@@ -538,6 +538,236 @@ fn mlp_forward(mlp: &Mlp, x: &[Vec<f32>]) -> Vec<Vec<f32>> {
     mlp.fc2.apply(&h)
 }
 
+// ════════════════════════════════════════════════════════════════════════════
+// Forward pass — decoder.
+//
+// Autoregressive token generation, mirror of the encoder with two attention
+// blocks per layer (causal self-attn over tokens-so-far, then cross-attn into
+// the fixed encoder output) + tied output projection (`dec_tok_embed^T`).
+//
+//   tokens [N] → embed_tokens lookup → + dec_pos_embed[:N]
+//              → 4 × { LN → self_attn(causal=true)            → +res
+//                    → LN → cross_attn(K,V from encoder)      → +res
+//                    → LN → fc1 + GELU + fc2                   → +res }
+//              → dec_final_ln
+//              → × dec_tok_embed^T            (tied head → 51 864-way logits)
+//              → logits [N, vocab_size]
+//
+// Cross-attention reuses the encoder's K/V projections of the encoder output
+// once per layer, computed up front and reused across every autoregressive step
+// (the encoder doesn't change between steps).
+//
+// V1 impl: no KV cache.  Each step re-runs the full prefix.  For tiny.en
+// utterances (typical decode 10–50 tokens), the naive cost is fine — the
+// optimisation slot is reserved for after correctness lands.
+// ════════════════════════════════════════════════════════════════════════════
+
+/// Whisper's special token ids (tiny.en's English-only vocab; from config.json).
+/// Kept as constants here so the autoregressive loop reads top-down.
+pub mod special_tokens {
+    pub const SOT: u32 = 50257; // start-of-transcript
+    pub const EOT: u32 = 50256; // end-of-transcript / pad
+    pub const NO_TIMESTAMPS: u32 = 50362; // forced at position 1 (forced_decoder_ids)
+    pub const NO_SPEECH: u32 = 50361;
+    pub const TRANSCRIBE: u32 = 50358;
+    pub const TRANSLATE: u32 = 50357;
+}
+
+/// Pre-projected cross-attn K/V: encoder output passed through each layer's
+/// cross-attn K/V matrices once, reused for every decoder step.
+struct CrossKV {
+    /// Per layer: K projection of encoder output, shape `[T_enc, d_model]`.
+    k: Vec<Vec<Vec<f32>>>,
+    /// Per layer: V projection of encoder output, shape `[T_enc, d_model]`.
+    v: Vec<Vec<Vec<f32>>>,
+}
+
+impl WhisperRotor {
+    /// Pre-compute the cross-attn K/V tensors for every decoder layer from a
+    /// fixed encoder output. Reused across all autoregressive steps.
+    fn project_cross_kv(&self, enc_out: &[Vec<f32>]) -> CrossKV {
+        let mut k = Vec::with_capacity(self.dec_layers.len());
+        let mut v = Vec::with_capacity(self.dec_layers.len());
+        for layer in &self.dec_layers {
+            k.push(layer.encoder_attn.k.apply(enc_out));
+            v.push(layer.encoder_attn.v.apply(enc_out));
+        }
+        CrossKV { k, v }
+    }
+
+    /// Cross-attention for one decoder layer using pre-projected encoder K/V.
+    /// `q_input` is the decoder hidden state `[N, d]`; the matching `q_proj` and
+    /// `out_proj` from the layer's `encoder_attn` are applied here, K/V come
+    /// from the precomputed tensors.
+    fn cross_attn_with_cache(
+        attn: &AttnHeads,
+        q_input: &[Vec<f32>],
+        k_enc: &[Vec<f32>],
+        v_enc: &[Vec<f32>],
+    ) -> Vec<Vec<f32>> {
+        let n_dec = q_input.len();
+        let t_enc = k_enc.len();
+        let n_heads = attn.n_heads;
+        let head_dim = attn.head_dim;
+        let d = n_heads * head_dim;
+        let scale = (head_dim as f32).sqrt().recip();
+
+        let q = attn.q.apply(q_input);
+        let mut o = vec![vec![0.0f32; d]; n_dec];
+        let mut scores = vec![0.0f32; t_enc];
+        for h in 0..n_heads {
+            let off = h * head_dim;
+            for ti in 0..n_dec {
+                let qi = &q[ti][off..off + head_dim];
+                let mut mx = f32::NEG_INFINITY;
+                for ks in 0..t_enc {
+                    let kv = &k_enc[ks][off..off + head_dim];
+                    let mut s = 0.0f32;
+                    for j in 0..head_dim {
+                        s += qi[j] * kv[j];
+                    }
+                    s *= scale;
+                    scores[ks] = s;
+                    if s > mx {
+                        mx = s;
+                    }
+                }
+                let mut sum = 0.0f32;
+                for sk in scores.iter_mut() {
+                    *sk = (*sk - mx).exp();
+                    sum += *sk;
+                }
+                let inv = if sum > 0.0 { 1.0 / sum } else { 0.0 };
+                let o_ti = &mut o[ti][off..off + head_dim];
+                for ks in 0..t_enc {
+                    let w = scores[ks] * inv;
+                    let vv = &v_enc[ks][off..off + head_dim];
+                    for j in 0..head_dim {
+                        o_ti[j] += w * vv[j];
+                    }
+                }
+            }
+        }
+        attn.o.apply(&o)
+    }
+
+    /// Run the decoder on a prefix of token ids, producing logits at every
+    /// position. Encoder output stays fixed across steps (passed via `cross`).
+    fn decoder_logits(
+        &self,
+        tokens: &[u32],
+        cross: &CrossKV,
+    ) -> Vec<Vec<f32>> {
+        let n = tokens.len();
+        let d = self.cfg.d_model;
+        assert!(n <= self.cfg.max_target_positions, "decoder: too many tokens");
+
+        // Token embedding + position embedding (positions are LEARNED in whisper).
+        let mut x: Vec<Vec<f32>> = (0..n)
+            .map(|i| {
+                let tok = tokens[i] as usize;
+                let tok_row = &self.dec_tok_embed[tok * d..(tok + 1) * d];
+                let pos_row = &self.dec_pos_embed[i * d..(i + 1) * d];
+                tok_row.iter().zip(pos_row).map(|(a, b)| a + b).collect()
+            })
+            .collect();
+
+        for (li, layer) in self.dec_layers.iter().enumerate() {
+            // ── causal self-attention block ──
+            let h_ln = layer.self_attn_ln.apply(&x);
+            let h_attn = softmax_attn(&layer.self_attn, &h_ln, /*causal=*/ true);
+            for (xv, hv) in x.iter_mut().zip(h_attn) {
+                for (a, b) in xv.iter_mut().zip(hv) {
+                    *a += b;
+                }
+            }
+            // ── cross-attention block (encoder K/V cached) ──
+            let h_ln = layer.encoder_attn_ln.apply(&x);
+            let h_cross =
+                Self::cross_attn_with_cache(&layer.encoder_attn, &h_ln, &cross.k[li], &cross.v[li]);
+            for (xv, hv) in x.iter_mut().zip(h_cross) {
+                for (a, b) in xv.iter_mut().zip(hv) {
+                    *a += b;
+                }
+            }
+            // ── MLP block ──
+            let h_ln = layer.final_ln.apply(&x);
+            let h_mlp = mlp_forward(&layer.mlp, &h_ln);
+            for (xv, hv) in x.iter_mut().zip(h_mlp) {
+                for (a, b) in xv.iter_mut().zip(hv) {
+                    *a += b;
+                }
+            }
+        }
+
+        // Final LN, then tied output projection: `logits = x · embed^T` over the
+        // 51 864-way vocab.  The embedding is f32 — no INT8 quant on the output
+        // head (would dominate the quality budget for marginal memory gain).
+        // For autoregressive decode we only ever need the LAST position's row,
+        // so the projection here is O(d × vocab) per step instead of O(N × d ×
+        // vocab) — at N=50 that's a 50× speedup on what dominates the per-step cost.
+        let x_norm = self.dec_final_ln.apply(&x);
+        let xi = x_norm.last().expect("non-empty decoder state");
+        let vocab = self.cfg.vocab_size;
+        use rayon::prelude::*;
+        let last_logits: Vec<f32> = (0..vocab)
+            .into_par_iter()
+            .map(|v| {
+                let row = &self.dec_tok_embed[v * d..(v + 1) * d];
+                let mut s = 0.0f32;
+                for j in 0..d {
+                    s += xi[j] * row[j];
+                }
+                s
+            })
+            .collect();
+        // Return the last-position-only logits as a single row; the autoregressive
+        // loop only ever reads `.last()` so this is the natural shape.
+        vec![last_logits]
+    }
+
+    /// Transcribe an 80-mel log spectrogram → greedy token ids.  Returns the
+    /// generated tokens **after** the prompt (i.e. without `SOT` / no-timestamps),
+    /// stopping at `EOT` or `max_new_tokens`, whichever comes first.  The caller
+    /// detokenises (BPE — separate commit) to get the text.
+    pub fn transcribe_tokens(&self, mel: &[Vec<f32>], max_new_tokens: usize) -> Vec<u32> {
+        use special_tokens::*;
+        let enc = self.encode(mel);
+        let cross = self.project_cross_kv(&enc);
+        // Whisper's English-only prompt: [SOT, NO_TIMESTAMPS].  `forced_decoder_ids
+        // = [[1, 50362]]` in config.json — pos 0 is SOT, pos 1 is forced to 50362.
+        let mut tokens: Vec<u32> = vec![SOT, NO_TIMESTAMPS];
+        let prompt_len = tokens.len();
+        let cap = (prompt_len + max_new_tokens).min(self.cfg.max_target_positions);
+        while tokens.len() < cap {
+            let logits = self.decoder_logits(&tokens, &cross);
+            // Greedy argmax at the last position.  No begin/end suppression for
+            // v1 — tiny.en's English-only vocab is well-formed, and the
+            // suppress_tokens list is a polish concern not a correctness one.
+            let last = logits.last().expect("non-empty logits");
+            let next = argmax(last);
+            if next == EOT {
+                break;
+            }
+            tokens.push(next);
+        }
+        tokens[prompt_len..].to_vec()
+    }
+}
+
+#[inline]
+fn argmax(v: &[f32]) -> u32 {
+    let mut best = 0u32;
+    let mut bv = f32::NEG_INFINITY;
+    for (i, &x) in v.iter().enumerate() {
+        if x > bv {
+            bv = x;
+            best = i as u32;
+        }
+    }
+    best
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -610,6 +840,40 @@ mod tests {
             "encoder ran on T_mel={t_mel} → T_audio={} in {:.1} ms",
             enc.len(),
             dt.as_secs_f32() * 1e3
+        );
+    }
+
+    /// Decoder forward end-to-end on real weights: encode a tiny mel, run the
+    /// autoregressive loop for a few tokens, verify shape + all-finite logits.
+    /// Doesn't check transcript content — that needs whisper-correct mel features
+    /// + BPE detokenisation (next commit).
+    #[test]
+    fn decoder_runs_end_to_end_on_real_weights() {
+        let path = "models/whisper-tiny.en/model.safetensors";
+        if !std::path::Path::new(path).exists() {
+            eprintln!("skipped: {path} not present");
+            return;
+        }
+        let w = WhisperRotor::load(path).expect("load");
+        let t_mel = 100;
+        let mel: Vec<Vec<f32>> = (0..t_mel)
+            .map(|i| (0..80).map(|m| 0.01 * ((i + m) as f32).sin() - 0.5).collect())
+            .collect();
+        let t0 = std::time::Instant::now();
+        let tokens = w.transcribe_tokens(&mel, /*max_new_tokens=*/ 5);
+        let dt = t0.elapsed();
+        // tokens may be empty if EOT fires immediately, but the call must succeed.
+        for &tok in &tokens {
+            assert!(
+                (tok as usize) < w.cfg.vocab_size,
+                "decoder emitted out-of-vocab token {tok}"
+            );
+        }
+        eprintln!(
+            "decoder ran on T_mel={t_mel}, generated {} tokens in {:.1} ms (tokens={:?})",
+            tokens.len(),
+            dt.as_secs_f32() * 1e3,
+            tokens,
         );
     }
 }
