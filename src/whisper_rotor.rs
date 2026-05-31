@@ -560,6 +560,96 @@ unsafe fn gelu_row_avx2(row: *mut f32, n: usize) {
     }
 }
 
+// ── Pointwise 1×1 2D conv inner kernel — parakeet subsampling stem ─────────
+//
+// For one (co, to) output row, accumulates the c_in input channels at the
+// same spatial position using AVX2 ymm registers (no per-output-pixel store
+// thrash). Processes 8 contiguous F-axis outputs per pass through c_in.
+// Scalar tail handles non-multiples of 8.
+//
+// Hot loop layout:
+//   for fo_block in (0..f8).step_by(8):
+//     acc = bias_vec
+//     for ci in 0..c_in:
+//       w = broadcast w_row[ci]
+//       x = load 8 floats at x_base + ci * stride + fo_block
+//       acc = fmadd(w, x, acc)
+//     store(out + fo_block, acc)
+
+/// `out[0..f] := bias + Σ_ci w_row[ci] * x[ci * stride + 0..f]` for c_in input
+/// channels, F-axis output positions. AVX2+FMA fast path; scalar fallback.
+/// Used by parakeet's `conv2d_pointwise`.
+///
+/// # Safety
+/// `w_row` must have length ≥ `c_in`.  `x_base` must point to at least
+/// `(c_in - 1) * stride + f` valid floats.  `out` must have length ≥ `f`.
+#[inline]
+pub fn pointwise_row_pub(
+    w_row: &[f32],
+    x_base: *const f32,
+    stride: usize,
+    bias: f32,
+    c_in: usize,
+    out: &mut [f32],
+    f: usize,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            // SAFETY: feature-detected; caller's safety doc covers the buffers.
+            unsafe {
+                pointwise_row_avx2(w_row.as_ptr(), x_base, stride, bias, c_in, out.as_mut_ptr(), f);
+            }
+            return;
+        }
+    }
+    // Scalar fallback.
+    for fo in 0..f {
+        let mut acc = bias;
+        for ci in 0..c_in {
+            unsafe {
+                acc += w_row[ci] * *x_base.add(ci * stride + fo);
+            }
+        }
+        out[fo] = acc;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn pointwise_row_avx2(
+    w_row: *const f32,
+    x_base: *const f32,
+    stride: usize,
+    bias: f32,
+    c_in: usize,
+    out: *mut f32,
+    f: usize,
+) {
+    use std::arch::x86_64::*;
+    let bias_v = _mm256_set1_ps(bias);
+    let f8 = f & !7;
+    let mut fo_block = 0usize;
+    while fo_block < f8 {
+        let mut acc = bias_v;
+        for ci in 0..c_in {
+            let w = _mm256_set1_ps(*w_row.add(ci));
+            let x = _mm256_loadu_ps(x_base.add(ci * stride + fo_block));
+            acc = _mm256_fmadd_ps(w, x, acc);
+        }
+        _mm256_storeu_ps(out.add(fo_block), acc);
+        fo_block += 8;
+    }
+    // Scalar tail.
+    for fo in f8..f {
+        let mut acc = bias;
+        for ci in 0..c_in {
+            acc += *w_row.add(ci) * *x_base.add(ci * stride + fo);
+        }
+        *out.add(fo) = acc;
+    }
+}
+
 // ── Element-wise GLU: `out[i] := a[i] * sigmoid(b[i])` ──────────────────────
 //
 // Used by parakeet's Conformer conv module after pointwise1 (which doubles the

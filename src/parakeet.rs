@@ -2059,13 +2059,38 @@ fn conv2d_depthwise(
 
 /// Pointwise 1×1 2D conv: weight shape [C_out, C_in, 1, 1].
 ///
-/// We tried two SIMD reorganisations and both regressed (the transpose was
-/// cache-hostile on writes; the F-axis axpy reorganization had 256× more
-/// stores than the scalar version's accumulator pattern). The original
-/// scalar inner accumulator with Rayon-parallel c_out turns out to be
-/// reasonably auto-vectorised by rustc on AVX2 hardware; the strided x
-/// access fits in L3 at the 110m's shape (~5.6 MB per layer).
+/// Uses `whisper_rotor::pointwise_row_pub` for the inner kernel — AVX2+FMA
+/// accumulators across 8 contiguous F-axis outputs per pass through c_in,
+/// no per-output-pixel store thrash. Outer Rayon over c_out keeps all
+/// cores busy.
 fn conv2d_pointwise(
+    x: &[f32], c_in: usize, t: usize, f: usize,
+    w: &[f32], b: &[f32],
+    c_out: usize,
+) -> (Vec<f32>, usize, usize) {
+    use rayon::prelude::*;
+    let mut y = vec![0.0f32; c_out * t * f];
+    let stride = t * f; // distance between consecutive c_in slices in x
+    y.par_chunks_mut(t * f).enumerate().for_each(|(co, plane)| {
+        let w_row = &w[co * c_in..(co + 1) * c_in];
+        let bias = b[co];
+        for to in 0..t {
+            // SAFETY: x_base points into the input tensor; we read
+            // ci ∈ [0, c_in) of `stride`-sized slices and write `f` floats.
+            unsafe {
+                let x_base = x.as_ptr().add(to * f);
+                let out = &mut plane[to * f..(to + 1) * f];
+                crate::whisper_rotor::pointwise_row_pub(
+                    w_row, x_base, stride, bias, c_in, out, f,
+                );
+            }
+        }
+    });
+    (y, t, f)
+}
+
+#[allow(dead_code)]
+fn conv2d_pointwise_scalar(
     x: &[f32], c_in: usize, t: usize, f: usize,
     w: &[f32], b: &[f32],
     c_out: usize,
