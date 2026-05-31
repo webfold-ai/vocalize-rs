@@ -48,6 +48,7 @@ pub mod q4_0;
 pub mod vnni;
 
 /// Parakeet TDT-CTC-110M FastConformer model on our INT8+VNNI substrate.
-/// Loader + Config + SentencePiece detokeniser + CTC greedy decode; encoder
-/// forward is scaffolded (next-session work).
+/// Loader + Config + SentencePiece detokeniser + full encoder forward
+/// (subsampling + 17 Conformer blocks with relpos MHA + conv module) + CTC
+/// greedy decode. TDT decoder pending.
 pub mod parakeet;

@@ -350,6 +350,91 @@ impl SttEngine for WhisperRotorEngine {
     }
 }
 
+// ── parakeet TDT-CTC-110M (CTC path) behind the SttEngine trait ─────────────
+
+/// NVIDIA's parakeet-tdt_ctc-110m on the same INT8+AVX-VNNI+Rayon substrate as
+/// `WhisperRotorEngine`. Ships the CTC decoder path today (greedy collapse);
+/// the TDT decoder (prediction LSTM + joint network + autoregressive emit) is
+/// a separate addition. Punctuation/casing quality is noticeably better than
+/// whisper-tiny.en's; encoder cost scales with parameter count (~3× tiny.en).
+///
+/// Like `WhisperRotorEngine`, `push_audio` accumulates samples; `finalize`
+/// runs the full pipeline. Single-utterance granularity — there is no
+/// frame-incremental form yet (FastConformer attends across the whole
+/// sequence inside each block).
+pub struct ParakeetEngine {
+    model: crate::parakeet::Parakeet,
+    vocab: crate::parakeet::ParakeetVocab,
+    buf: Vec<f32>,
+}
+
+impl ParakeetEngine {
+    /// Load from a directory containing `model.safetensors` and `vocab.txt`.
+    /// Defaults assume `models/parakeet-tdt-ctc-110m/`. AVX-VNNI re-encoding
+    /// happens inside the loader for every INT8 affine; no second `use_vnni`
+    /// pass needed.
+    pub fn load_from_dir(model_dir: &str) -> anyhow::Result<Self> {
+        let model =
+            crate::parakeet::Parakeet::load(&format!("{model_dir}/model.safetensors"))?;
+        let vocab = crate::parakeet::ParakeetVocab::load(&format!("{model_dir}/vocab.txt"))?;
+        Ok(Self {
+            model,
+            vocab,
+            buf: Vec::new(),
+        })
+    }
+}
+
+impl SttEngine for ParakeetEngine {
+    fn push_audio(&mut self, samples: &[f32]) -> String {
+        // Parakeet, like whisper, needs the full utterance before encoding —
+        // no incremental partials in this version. Buffer; finalize transcribes.
+        self.buf.extend_from_slice(samples);
+        String::new()
+    }
+    fn finalize(&mut self) -> String {
+        // Under ~0.1 s of audio → not enough mel frames after 8× downsample
+        // (138 enc frames for 11 s JFK; below this it's all blank).
+        if self.buf.len() < 1_600 {
+            self.buf.clear();
+            return String::new();
+        }
+        let profile = std::env::var("VOCALIZE_PROFILE").as_deref() == Ok("1");
+        let signal = std::mem::take(&mut self.buf);
+
+        let t = std::time::Instant::now();
+        let mel = crate::parakeet::parakeet_logmel(&signal);
+        let dt_mel = t.elapsed();
+
+        let t = std::time::Instant::now();
+        let enc = self.model.encode(&mel);
+        let dt_enc = t.elapsed();
+
+        let t = std::time::Instant::now();
+        let logits = self.model.ctc.proj.apply(&enc);
+        let tokens = crate::parakeet::ctc_greedy_decode(&logits, self.model.cfg.blank_id);
+        let text = self.vocab.decode(&tokens);
+        let dt_ctc = t.elapsed();
+
+        if profile {
+            let total = dt_mel + dt_enc + dt_ctc;
+            let pct = |x: std::time::Duration| {
+                100.0 * x.as_secs_f32() / total.as_secs_f32().max(1e-9)
+            };
+            eprintln!(
+                "    [finalize stages] mel {:>6.1} ms ({:>4.1}%) · encoder {:>6.1} ms ({:>4.1}%) · ctc {:>6.1} ms ({:>4.1}%)",
+                dt_mel.as_secs_f32() * 1e3, pct(dt_mel),
+                dt_enc.as_secs_f32() * 1e3, pct(dt_enc),
+                dt_ctc.as_secs_f32() * 1e3, pct(dt_ctc),
+            );
+        }
+        text
+    }
+    fn reset(&mut self) {
+        self.buf.clear();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -31,14 +31,15 @@
 //!     → autoregressive emit with duration-based frame consumption
 //! ```
 //!
-//! ## Scope of this scaffold
+//! ## Scope
 //!
-//! Loader maps all 706 tensors to typed slots. Forward pass is `todo!()` for
-//! the Conformer block contents — the seam is clean for the next session(s)
-//! that implement the subsampling stem, the macaron FFNs, the relative-pos
-//! MHA, and the conv module. The CTC decoder (greedy collapse) is implemented
-//! since it's small (~30 LOC) and doesn't depend on the autoregressive
-//! prediction network the TDT path needs.
+//! Loader maps all 706 tensors to typed slots. The full encoder forward
+//! (subsampling stem + 17 Conformer blocks: macaron FFNs, Transformer-XL
+//! relative-position MHA, GLU/depthwise/BatchNorm conv module) and the CTC
+//! decoder (greedy collapse) are implemented and exercised by
+//! `bin/parakeet_test` and the `--parakeet` CLI flag in `vocalize`. The TDT
+//! decoder (prediction LSTM + joint network + autoregressive duration emit)
+//! is the next addition; CTC ships today.
 
 use crate::model::{Affine, Normalize};
 use crate::whisper_rotor::LinAffine;
@@ -407,6 +408,59 @@ impl ParakeetVocab {
         }
         out
     }
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// NeMo-compatible mel preprocessing.
+// ════════════════════════════════════════════════════════════════════════════
+
+/// NeMo's `log_guard` epsilon (`2^-24`) — the log floor that replaces our
+/// frontend's `1e-10`.
+pub const PARAKEET_LOG_GUARD: f32 = 5.960_464_5e-8;
+
+/// 80-bin log-mel + per-feature (mean/std) normalisation across the utterance,
+/// matching NeMo's `AudioToMelSpectrogramPreprocessor` defaults.
+///
+/// Pipeline: reuse our existing 80-mel front-end (n_fft=512, hop=160, win=400,
+/// same as parakeet) → unwind the natural-log step → re-log with NeMo's
+/// `log_guard = 2^-24` → subtract per-bin mean → divide by per-bin std.
+///
+/// The two-step log undo/redo is cheap (~1 ms on JFK) and avoids the
+/// `1e-10` floor our whisper front-end uses, which slightly perturbs the
+/// silence frames the encoder sees and matters for short utterances.
+pub fn parakeet_logmel(signal: &[f32]) -> Vec<Vec<f32>> {
+    let fe = crate::dsp::MelFrontend::new_16k_mels(80);
+    let mut x = fe.logmel(signal);
+    let t = x.len();
+    if t == 0 {
+        return x;
+    }
+    let n = x[0].len();
+    // Reverse whisper's `ln(power + 1e-10)` and apply NeMo's `ln(power + 2^-24)`.
+    for row in x.iter_mut() {
+        for v in row.iter_mut() {
+            let power = v.exp();
+            *v = (power + PARAKEET_LOG_GUARD).ln();
+        }
+    }
+    // Per-feature mean/std normalisation (subtract mean, divide by std per mel bin).
+    for mi in 0..n {
+        let mut sum = 0.0f32;
+        for ti in 0..t {
+            sum += x[ti][mi];
+        }
+        let mean = sum / t as f32;
+        let mut var = 0.0f32;
+        for ti in 0..t {
+            let d = x[ti][mi] - mean;
+            var += d * d;
+        }
+        let std = (var / t as f32 + 1e-5).sqrt();
+        for ti in 0..t {
+            x[ti][mi] = (x[ti][mi] - mean) / std;
+        }
+    }
+    x
 }
 
 // ════════════════════════════════════════════════════════════════════════════
