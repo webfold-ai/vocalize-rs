@@ -72,50 +72,109 @@ impl Lcg {
 // Each is a sequence map `[T][·] → [T][·]` (the `Scan` also threads its state).
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// **Affine** `y = x·Wᵀ + b`, with `w` row-major `[out_dim][in_dim]` — candle's layout.
+/// **Affine** `y = x·Wᵀ + b` with **symmetric per-row INT8 quantised weights**.
+/// `w_i8` is row-major `[out_dim][in_dim]` int8; per row `o` the f32 weight is
+/// `W[o,i] = w_i8[o,i] * scale[o]`, where `scale[o] = max_abs(W_fp32[o,:]) / 127`
+/// (symmetric, no zero-point — `project_quant_flawstore_tax`: 2.1%-greedy-flip mode
+/// vs affine offset's 18.8%). Weights quantise once at load via [`Affine::from_fp32`].
+///
+/// Memory win: 4× smaller weight tensor → fits in L1/L2 for d=192 6-layer rotor.
+/// Inner loop uses x86_64 AVX2+FMA intrinsics directly (`_mm256_cvtepi8_epi32` +
+/// `_mm256_cvtepi32_ps` + `_mm256_fmadd_ps`) — 4 SIMD instructions per 8-lane chunk
+/// — falling back to scalar on non-AVX2 hardware. The previous `wide::f32x8` path
+/// regressed (16+ scalar `as f32` per chunk) because `wide` lacked a SIMD i8→f32
+/// conversion; the intrinsics version restores the cache-fit + bandwidth advantage.
 struct Affine {
-    w: Vec<f32>,
+    w_i8: Vec<i8>,
+    scale: Vec<f32>,
     b: Vec<f32>,
     in_dim: usize,
     out_dim: usize,
 }
+
+/// Mixed-precision dot product `Σ_i x[i] * (w_i8[i] as f32)`. AVX2+FMA fast path
+/// (`_mm_loadl_epi64` → `_mm256_cvtepi8_epi32` → `_mm256_cvtepi32_ps` → FMA), scalar
+/// fallback for non-x86 / pre-Haswell CPUs.
+#[inline]
+fn dot_i8_f32(x: &[f32], w_i8: &[i8], n: usize) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            // SAFETY: feature-detected; both slices have length ≥ n.
+            return unsafe { dot_i8_f32_avx2(x.as_ptr(), w_i8.as_ptr(), n) };
+        }
+    }
+    let mut acc = 0.0f32;
+    for i in 0..n {
+        acc += x[i] * (w_i8[i] as f32);
+    }
+    acc
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_i8_f32_avx2(x: *const f32, w_i8: *const i8, n: usize) -> f32 {
+    use std::arch::x86_64::*;
+    let mut acc = _mm256_setzero_ps();
+    let n8 = n & !7;
+    let mut i = 0usize;
+    while i < n8 {
+        // Load 8 i8 (low 64 bits of a 128-bit reg), sign-extend to 8 i32, convert to f32.
+        let wi8 = _mm_loadl_epi64(w_i8.add(i) as *const __m128i);
+        let wi32 = _mm256_cvtepi8_epi32(wi8);
+        let wf32 = _mm256_cvtepi32_ps(wi32);
+        // Load 8 f32 input lanes, FMA into accumulator.
+        let xf32 = _mm256_loadu_ps(x.add(i));
+        acc = _mm256_fmadd_ps(xf32, wf32, acc);
+        i += 8;
+    }
+    // Horizontal sum of the 8 lanes.
+    let mut buf = [0.0f32; 8];
+    _mm256_storeu_ps(buf.as_mut_ptr(), acc);
+    let mut s: f32 = buf.iter().sum();
+    // Scalar tail.
+    while i < n {
+        s += *x.add(i) * (*w_i8.add(i) as f32);
+        i += 1;
+    }
+    s
+}
+
 impl Affine {
     fn random(in_dim: usize, out_dim: usize, rng: &mut Lcg) -> Self {
         let scale = (2.0 / in_dim as f32).sqrt(); // He-ish
-        Self {
-            w: rng.fill(in_dim * out_dim, scale),
-            b: vec![0.0; out_dim],
-            in_dim,
-            out_dim,
-        }
+        let w_fp32 = rng.fill(in_dim * out_dim, scale);
+        Self::from_fp32(&w_fp32, vec![0.0; out_dim], in_dim, out_dim)
     }
-    /// One frame: `out[o] = b[o] + Σ_i x[i] * W[o,i]`. SIMD'd via `wide::f32x8`
-    /// (8 lanes, AVX2/FMA on x86_64, NEON on aarch64), with a scalar tail for the
-    /// last `in_dim mod 8` elements. Profile (CPU, JFK 11s, d=192 6-layer rotor):
-    /// `model.forward` is 99.8% of inference; this loop dominates inside it.
+
+    /// Quantise an fp32 weight tensor to symmetric per-row int8 at load time.
+    fn from_fp32(w_fp32: &[f32], b: Vec<f32>, in_dim: usize, out_dim: usize) -> Self {
+        assert_eq!(w_fp32.len(), in_dim * out_dim);
+        let mut w_i8 = Vec::with_capacity(in_dim * out_dim);
+        let mut scale = Vec::with_capacity(out_dim);
+        for o in 0..out_dim {
+            let row = &w_fp32[o * in_dim..(o + 1) * in_dim];
+            let max_abs = row.iter().fold(0.0f32, |acc, &v| acc.max(v.abs()));
+            let s = if max_abs > 1e-12 { max_abs / 127.0 } else { 1.0 };
+            scale.push(s);
+            for &v in row {
+                let q = (v / s).round().clamp(-127.0, 127.0) as i8;
+                w_i8.push(q);
+            }
+        }
+        Self { w_i8, scale, b, in_dim, out_dim }
+    }
+
+    /// One frame: `out[o] = b[o] + scale[o] * Σ_i x[i] * w_i8[o,i]`. Dequant scale
+    /// applied once per row, outside the inner dot product so the i8 weights stay
+    /// packed through the whole SIMD reduction.
     fn frame(&self, x: &[f32], out: &mut [f32]) {
-        use wide::f32x8;
         let n = self.in_dim;
-        let n8 = n & !7; // floor to multiple of 8
         for o in 0..self.out_dim {
-            let row = &self.w[o * n..o * n + n];
-            let mut acc_v = f32x8::ZERO;
-            let mut i = 0;
-            while i < n8 {
-                // SAFETY: i + 8 ≤ n8 ≤ n by loop bound; both slices have length n.
-                let xa: [f32; 8] = x[i..i + 8].try_into().unwrap();
-                let wa: [f32; 8] = row[i..i + 8].try_into().unwrap();
-                let xv = f32x8::new(xa);
-                let wv = f32x8::new(wa);
-                acc_v = xv.mul_add(wv, acc_v); // acc += xv * wv
-                i += 8;
-            }
-            let mut acc = acc_v.reduce_add() + self.b[o];
-            while i < n {
-                acc = x[i].mul_add(row[i], acc);
-                i += 1;
-            }
-            out[o] = acc;
+            let row = &self.w_i8[o * n..(o + 1) * n];
+            let s = self.scale[o];
+            let acc = dot_i8_f32(x, row, n);
+            out[o] = acc * s + self.b[o];
         }
     }
     /// Per-frame matmul, batch-parallel across the T input frames via Rayon.
@@ -421,12 +480,9 @@ impl AcousticModel {
         let affine = |p: &str| -> Result<Affine> {
             let (ws, w) = get(&format!("{p}.weight"))?;
             let (_, b) = get(&format!("{p}.bias"))?;
-            Ok(Affine {
-                out_dim: ws[0],
-                in_dim: ws[1],
-                w,
-                b,
-            })
+            // INT8 symmetric per-row quantise at load (memory `project_quant_flawstore_tax`:
+            // symmetric → 2.1% greedy flip vs affine offset's 18.8%; use symmetric).
+            Ok(Affine::from_fp32(&w, b, ws[1], ws[0]))
         };
         let norm = |p: &str| -> Result<Normalize> {
             let (_, w) = get(&format!("{p}.weight"))?;
@@ -473,12 +529,7 @@ impl AcousticModel {
                 // theta_gen.weight is [d/2, d]; bias is implicit zero (linear_no_bias).
                 // decay is per-plane [d/2]; ρ = σ(decay) (damped rotor, recency + bounded state).
                 let (ws, w) = get(&format!("{p}.theta_gen.weight"))?;
-                let theta_gen = Affine {
-                    out_dim: ws[0],
-                    in_dim: ws[1],
-                    w,
-                    b: vec![0.0; ws[0]],
-                };
+                let theta_gen = Affine::from_fp32(&w, vec![0.0; ws[0]], ws[1], ws[0]);
                 let (_, decay) = get(&format!("{p}.decay"))?;
                 let rho: Vec<f32> = decay.iter().map(|&v| sigmoid(v)).collect();
                 Mixer::Rotor(Rotor { theta_gen, rho })

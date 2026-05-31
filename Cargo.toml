@@ -9,9 +9,6 @@ default-run = "vocalize"
 realfft = "3"
 hound = "3.5"
 anyhow = "1"
-# 8-wide SIMD f32 (AVX2/FMA on x86_64, NEON on aarch64) for the dense Affine matmul
-# in `model.rs` — the inference hot path. Pure-Rust, no C, no runtime deps.
-wide = "0.7"
 # Sovereign sister-crate audio decode (FLAC/MP3/AAC), zero external deps, zero C.
 # WAV stays on hound. Replaces symphonia for the production STT data path: FLAC
 # (LibriSpeech), MP3 (CommonVoice), ADTS-AAC. transcode::flac is ~2.3× faster than
