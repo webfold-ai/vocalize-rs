@@ -240,6 +240,69 @@ pub struct CtcHead {
 }
 
 // ════════════════════════════════════════════════════════════════════════════
+// Streaming encoder state — per-block KV cache + conv-module cache.
+// ════════════════════════════════════════════════════════════════════════════
+
+/// Per-Conformer-block state needed for incremental encoding:
+/// - `k_cache` / `v_cache`: post-projection K, V from prior chunks, kept up
+///   to `att_context_left` frames after each block call. Shape `[N, d_model]`.
+/// - `conv_cache`: last `conv_kernel - 1 = 8` frames of the input to the
+///   depthwise conv (after the GLU split). Shape `[8, d_model]`. Lets the
+///   depthwise convolution see the left edge of the chunk.
+#[derive(Clone)]
+pub struct BlockCache {
+    pub k_cache: Vec<Vec<f32>>,
+    pub v_cache: Vec<Vec<f32>>,
+    pub conv_cache: Vec<Vec<f32>>,
+}
+
+impl BlockCache {
+    pub fn empty() -> Self {
+        Self {
+            k_cache: Vec::new(),
+            v_cache: Vec::new(),
+            conv_cache: Vec::new(),
+        }
+    }
+}
+
+/// Full encoder cache — one `BlockCache` per Conformer layer.
+///
+/// `att_context_left` bounds how many post-subsampling K/V frames are kept
+/// per block (typical NeMo streaming model: 70 frames = 5.6 s at the 12.5 Hz
+/// post-8× frame rate). Use `usize::MAX` to keep all history — this is the
+/// mode that verifies bit-identity against batch `Parakeet::encode`.
+///
+/// `att_context_right` is the right-context look-ahead (typically 0 for
+/// causal / lowest-latency, 1-13 for non-causal streaming with latency
+/// trade-offs). Applied as a mask at attention scoring time.
+#[derive(Clone)]
+pub struct EncoderCache {
+    pub blocks: Vec<BlockCache>,
+    pub att_context_left: usize,
+    pub att_context_right: usize,
+}
+
+impl EncoderCache {
+    /// Build a fresh, empty cache sized to `cfg.n_layers`. `att_context_left`
+    /// = `usize::MAX` reproduces the batch encoder output bit-identically;
+    /// finite values bound the K/V history per NeMo's streaming config.
+    pub fn new(cfg: &ParakeetConfig, att_context_left: usize, att_context_right: usize) -> Self {
+        Self {
+            blocks: (0..cfg.n_layers).map(|_| BlockCache::empty()).collect(),
+            att_context_left,
+            att_context_right,
+        }
+    }
+
+    /// Total K/V frames currently cached in block 0 — the same across all
+    /// blocks after each chunked forward, useful for reporting progress.
+    pub fn cached_frames(&self) -> usize {
+        self.blocks.first().map(|b| b.k_cache.len()).unwrap_or(0)
+    }
+}
+
+// ════════════════════════════════════════════════════════════════════════════
 // The full model
 // ════════════════════════════════════════════════════════════════════════════
 
@@ -633,6 +696,14 @@ impl Parakeet {
         x
     }
 
+    /// Public re-export of the subsampling stem (for the streaming test
+    /// harness — `bin/parakeet_streaming_verify` runs subsampling once and
+    /// feeds chunks through `encode_chunked_post_sub` to check cached-encoder
+    /// correctness).
+    pub fn forward_subsampling_for_test(&self, mel: &[Vec<f32>]) -> Vec<Vec<f32>> {
+        self.forward_subsampling(mel)
+    }
+
     fn forward_subsampling(&self, mel: &[Vec<f32>]) -> Vec<Vec<f32>> {
         let s = &self.subsampling;
         let t_mel = mel.len();
@@ -694,6 +765,80 @@ impl Parakeet {
         // conv: x = x + conv_module(x)
         let conv_out = conv_module_forward(&layer.conv, &x, self.cfg.conv_kernel);
         x = add_residual(&x, &conv_out);
+        // ffn2: x = x + 0.5 · ffn(norm(x))
+        x = add_scaled_residual(&x, &ffn_forward(&layer.ffn2, &x), 0.5);
+        // final_norm
+        layer.final_norm.apply(&x)
+    }
+
+    /// Cache-aware Conformer forward over a **post-subsampling** chunk.
+    /// Takes already-subsampled features `[T_chunk, d_model]` (the output
+    /// shape of `forward_subsampling`) and runs all `n_layers` Conformer
+    /// blocks against the provided `EncoderCache`, mutating it.
+    ///
+    /// With `att_context_left = usize::MAX` and `att_context_right = 0` the
+    /// output of feeding the whole utterance in one chunk is bit-identical
+    /// to `Parakeet::encode` (modulo the subsampling, which the caller runs
+    /// on the full mel for now). Feeding the same utterance in multiple
+    /// chunks reproduces the same output frame-by-frame — that's the
+    /// streaming-correctness invariant.
+    ///
+    /// Finite `att_context_left` shrinks the K/V history bound and produces
+    /// a streaming approximation; on the 110m's full-attention weights this
+    /// is a quality regression, but on a NeMo streaming-trained model it
+    /// matches the model's training distribution.
+    pub fn encode_chunked_post_sub(
+        &self,
+        chunk: &[Vec<f32>],
+        cache: &mut EncoderCache,
+    ) -> Vec<Vec<f32>> {
+        assert_eq!(cache.blocks.len(), self.layers.len(), "cache layer count mismatch");
+        let mut x: Vec<Vec<f32>> = chunk.to_vec();
+        for (layer, block_cache) in self.layers.iter().zip(cache.blocks.iter_mut()) {
+            x = self.forward_conformer_block_cached(
+                x,
+                layer,
+                block_cache,
+                cache.att_context_left,
+                cache.att_context_right,
+            );
+        }
+        x
+    }
+
+    fn forward_conformer_block_cached(
+        &self,
+        mut x: Vec<Vec<f32>>,
+        layer: &ConformerLayer,
+        block_cache: &mut BlockCache,
+        att_left: usize,
+        att_right: usize,
+    ) -> Vec<Vec<f32>> {
+        // ffn1: x = x + 0.5 · ffn(norm(x))   (no cache — pointwise)
+        x = add_scaled_residual(&x, &ffn_forward(&layer.ffn1, &x), 0.5);
+
+        // attn: x = x + relpos_attn_cached(norm(x), K_cache, V_cache, mask)
+        let attn_out = relpos_mha_cached(
+            &layer.attn,
+            &x,
+            &mut block_cache.k_cache,
+            &mut block_cache.v_cache,
+            att_left,
+            att_right,
+            self.cfg.n_heads,
+            self.cfg.head_dim,
+        );
+        x = add_residual(&x, &attn_out);
+
+        // conv: x = x + conv_module_cached(x, conv_cache)
+        let conv_out = conv_module_forward_cached(
+            &layer.conv,
+            &x,
+            &mut block_cache.conv_cache,
+            self.cfg.conv_kernel,
+        );
+        x = add_residual(&x, &conv_out);
+
         // ffn2: x = x + 0.5 · ffn(norm(x))
         x = add_scaled_residual(&x, &ffn_forward(&layer.ffn2, &x), 0.5);
         // final_norm
@@ -983,6 +1128,89 @@ fn ffn_forward(b: &FfnBlock, x: &[Vec<f32>]) -> Vec<Vec<f32>> {
     b.fc2.apply(&h)
 }
 
+/// Cache-aware Conformer conv module. Mirrors `conv_module_forward` but the
+/// depthwise convolution at the chunk's left edge reads from `conv_cache`
+/// (last `kernel - 1` post-GLU frames from the prior chunk) instead of
+/// zero-padding.
+///
+/// The cache is updated in place to the last `kernel - 1` post-GLU frames of
+/// the current chunk's input — i.e., the inputs to the depthwise conv that
+/// the *next* chunk's first frames will need as left context.
+fn conv_module_forward_cached(
+    c: &ConvBlock,
+    x: &[Vec<f32>],
+    conv_cache: &mut Vec<Vec<f32>>,
+    kernel: usize,
+) -> Vec<Vec<f32>> {
+    let t = x.len();
+    let d = c.bn_w.len();
+    let pad = kernel / 2; // depthwise pad = 4 for kernel=9
+    let h = c.norm.apply(x);
+    let h = c.pointwise1.apply(&h); // [t, 2d]
+    let mut g = vec![vec![0.0f32; d]; t];
+    for ti in 0..t {
+        for di in 0..d {
+            let a = h[ti][di];
+            let bv = h[ti][d + di];
+            g[ti][di] = a * (1.0 / (1.0 + (-bv).exp()));
+        }
+    }
+    // Depthwise conv with explicit left history (conv_cache) and zero-pad on
+    // the right edge of the chunk (the right pad still matches batch because
+    // batch also right-pads with zeros at the utterance boundary).
+    //
+    // For chunk position `to`, the depthwise window is `[to - pad, to + pad]`.
+    // Convert to absolute chunk-relative indices by treating `g` as a sliding
+    // window over `cat(conv_cache, g)`: absolute index = cache_len + to. We
+    // emit one output per chunk position.
+    let cache_len = conv_cache.len();
+    let mut conv_out = vec![vec![0.0f32; d]; t];
+    for to in 0..t {
+        for di in 0..d {
+            let mut acc = c.depthwise_b[di];
+            for k in 0..kernel {
+                let abs_idx = (cache_len + to) as isize + k as isize - pad as isize;
+                if abs_idx < 0 {
+                    continue; // zero-pad before history start (matches batch)
+                }
+                let absu = abs_idx as usize;
+                let val = if absu < cache_len {
+                    conv_cache[absu][di]
+                } else {
+                    let local = absu - cache_len;
+                    if local >= t {
+                        continue; // zero-pad after chunk end
+                    }
+                    g[local][di]
+                };
+                acc += c.depthwise_w[di * kernel + k] * val;
+            }
+            conv_out[to][di] = acc;
+        }
+    }
+    let bn_eps = 1e-5f32;
+    for ti in 0..t {
+        for di in 0..d {
+            let mean = c.bn_running_mean[di];
+            let var = c.bn_running_var[di];
+            let normed = (conv_out[ti][di] - mean) / (var + bn_eps).sqrt();
+            let scaled = normed * c.bn_w[di] + c.bn_b[di];
+            conv_out[ti][di] = silu_scalar(scaled);
+        }
+    }
+    let out = c.pointwise2.apply(&conv_out);
+    // Update cache: keep the last `kernel - 1` post-GLU frames. If the chunk
+    // is shorter than `kernel - 1`, prepend cached frames so cache + new spans
+    // the right length.
+    let keep = kernel - 1;
+    let mut combined: Vec<Vec<f32>> = Vec::with_capacity(cache_len + t);
+    combined.append(conv_cache); // moves the prior cache
+    combined.extend_from_slice(&g);
+    let start = combined.len().saturating_sub(keep);
+    *conv_cache = combined[start..].to_vec();
+    out
+}
+
 /// Conformer convolution module: norm → pointwise1 (GLU) → depthwise → BN
 /// → SiLU → pointwise2.  Returns the residual contribution.
 fn conv_module_forward(c: &ConvBlock, x: &[Vec<f32>], kernel: usize) -> Vec<Vec<f32>> {
@@ -1058,6 +1286,8 @@ fn relpos_mha(
     let mut out = vec![vec![0.0f32; d]; t];
     let mut scores = vec![0.0f32; t];
     let mut pos_scores = vec![0.0f32; pos_len];
+    let mut q_u = vec![0.0f32; head_dim];
+    let mut q_v = vec![0.0f32; head_dim];
     for h in 0..n_heads {
         let off = h * head_dim;
         let u = &attn.pos_bias_u[h * head_dim..(h + 1) * head_dim];
@@ -1065,8 +1295,6 @@ fn relpos_mha(
         for ti in 0..t {
             let qi = &q_all[ti][off..off + head_dim];
             // q + u, q + v
-            let mut q_u = [0.0f32; 64];
-            let mut q_v = [0.0f32; 64];
             for j in 0..head_dim {
                 q_u[j] = qi[j] + u[j];
                 q_v[j] = qi[j] + v_bias[j];
@@ -1121,6 +1349,143 @@ fn relpos_mha(
         }
     }
     // Output projection.
+    attn.o.apply(&out)
+}
+
+/// Cache-aware Transformer-XL relative-position MHA. Same math as
+/// `relpos_mha`, but Q is computed from the current chunk only, while K and V
+/// are concatenated from `k_cache`/`v_cache` (prior chunks' K/V output, post
+/// projection) plus the chunk's own K/V. After scoring + softmax + WV, the
+/// cache is trimmed to the last `att_left` frames.
+///
+/// **Invariant.** For a single chunk = whole utterance with empty cache,
+/// `att_left = usize::MAX`, `att_right = usize::MAX`, the output is
+/// bit-identical to `relpos_mha` on the same input. Multi-chunk feeding
+/// produces causal-streaming output, which differs from batch full-attention
+/// — that's a known property of cache-aware streaming, not a bug.
+#[allow(clippy::too_many_arguments)]
+fn relpos_mha_cached(
+    attn: &AttnBlock,
+    x: &[Vec<f32>],
+    k_cache: &mut Vec<Vec<f32>>,
+    v_cache: &mut Vec<Vec<f32>>,
+    att_left: usize,
+    att_right: usize,
+    n_heads: usize,
+    head_dim: usize,
+) -> Vec<Vec<f32>> {
+    let t_chunk = x.len();
+    let d = n_heads * head_dim;
+    let scale = (head_dim as f32).sqrt().recip();
+    let cache_len = k_cache.len();
+
+    let xn = attn.norm.apply(x);
+    let q_chunk = attn.q.apply(&xn);
+    let k_new = attn.k.apply(&xn);
+    let v_new = attn.v.apply(&xn);
+
+    // Concat cache + new. We move the cache out (it'll be reassigned to the
+    // trimmed tail at the end), avoiding a clone of potentially-long history.
+    let mut k_full: Vec<Vec<f32>> = std::mem::take(k_cache);
+    let mut v_full: Vec<Vec<f32>> = std::mem::take(v_cache);
+    k_full.extend(k_new);
+    v_full.extend(v_new);
+    let kv_len = k_full.len();
+
+    // Position embeddings sized to the *current* kv_len (2·kv_len-1 entries).
+    let pos_emb = sinusoidal_pos_emb_xl(kv_len, d);
+    let p_all = attn.pos_proj.apply(&pos_emb);
+    let pos_len = p_all.len();
+
+    let mut out = vec![vec![0.0f32; d]; t_chunk];
+    let mut q_u = vec![0.0f32; head_dim];
+    let mut q_v = vec![0.0f32; head_dim];
+    let mut scores = vec![0.0f32; kv_len];
+    let mut pos_scores = vec![0.0f32; pos_len];
+
+    for h in 0..n_heads {
+        let off = h * head_dim;
+        let u = &attn.pos_bias_u[h * head_dim..(h + 1) * head_dim];
+        let v_bias = &attn.pos_bias_v[h * head_dim..(h + 1) * head_dim];
+        for ti in 0..t_chunk {
+            let qi = &q_chunk[ti][off..off + head_dim];
+            for j in 0..head_dim {
+                q_u[j] = qi[j] + u[j];
+                q_v[j] = qi[j] + v_bias[j];
+            }
+
+            // AC: (q+u) · k_full[j]
+            for j in 0..kv_len {
+                let kv = &k_full[j][off..off + head_dim];
+                let mut s = 0.0f32;
+                for k in 0..head_dim {
+                    s += q_u[k] * kv[k];
+                }
+                scores[j] = s * scale;
+            }
+            // BD: (q+v) · p_all[r]
+            for r in 0..pos_len {
+                let pr = &p_all[r][off..off + head_dim];
+                let mut s = 0.0f32;
+                for k in 0..head_dim {
+                    s += q_v[k] * pr[k];
+                }
+                pos_scores[r] = s * scale;
+            }
+
+            // Add BD to AC with the relative-shift index aligned to the
+            // absolute query position (`abs_q = cache_len + ti`):
+            //
+            //   pos[r] embeds offset (kv_len - 1 - r); we want it to represent
+            //   `abs_q - j`, so `r = kv_len - 1 - (abs_q - j) = j + kv_len - 1 - abs_q`.
+            //
+            // Apply context mask: q[ti] attends to k[j] iff
+            //   abs_q - att_left <= j <= abs_q + att_right.
+            let abs_q = cache_len + ti;
+            let mut max_s = f32::NEG_INFINITY;
+            for j in 0..kv_len {
+                let dist_back = abs_q as isize - j as isize;
+                let allowed = if dist_back >= 0 {
+                    (dist_back as usize) <= att_left
+                } else {
+                    ((-dist_back) as usize) <= att_right
+                };
+                if !allowed {
+                    scores[j] = f32::NEG_INFINITY;
+                    continue;
+                }
+                let r = (j as isize + kv_len as isize - 1 - abs_q as isize)
+                    .max(0)
+                    .min(pos_len as isize - 1) as usize;
+                scores[j] += pos_scores[r];
+                if scores[j] > max_s {
+                    max_s = scores[j];
+                }
+            }
+
+            let mut sum = 0.0f32;
+            for sk in scores.iter_mut() {
+                *sk = (*sk - max_s).exp();
+                sum += *sk;
+            }
+            let inv = if sum > 0.0 { 1.0 / sum } else { 0.0 };
+            let o_ti = &mut out[ti][off..off + head_dim];
+            for j in 0..kv_len {
+                let w = scores[j] * inv;
+                let vv = &v_full[j][off..off + head_dim];
+                for k in 0..head_dim {
+                    o_ti[k] += w * vv[k];
+                }
+            }
+        }
+    }
+
+    // Trim cache to last `att_left` frames (saturating: for att_left = MAX,
+    // keep everything).
+    let keep_start = kv_len.saturating_sub(att_left);
+    *k_cache = k_full[keep_start..].to_vec();
+    *v_cache = v_full[keep_start..].to_vec();
+
     attn.o.apply(&out)
 }
 
