@@ -1054,18 +1054,36 @@ impl Parakeet {
         layer: &ConformerLayer,
         pos_emb: &[Vec<f32>],
     ) -> Vec<Vec<f32>> {
+        let profile = std::env::var("VOCALIZE_PARAKEET_PROFILE").as_deref() == Ok("1");
+        let t0 = std::time::Instant::now();
         // ffn1: x = x + 0.5 · ffn(norm(x))
         x = add_scaled_residual(&x, &ffn_forward(&layer.ffn1, &x), 0.5);
+        let t1 = std::time::Instant::now();
         // attn: x = x + relpos_attn(norm(x))
         let attn_out = relpos_mha(&layer.attn, &x, pos_emb, self.cfg.n_heads, self.cfg.head_dim);
         x = add_residual(&x, &attn_out);
+        let t2 = std::time::Instant::now();
         // conv: x = x + conv_module(x)
         let conv_out = conv_module_forward(&layer.conv, &x, self.cfg.conv_kernel);
         x = add_residual(&x, &conv_out);
+        let t3 = std::time::Instant::now();
         // ffn2: x = x + 0.5 · ffn(norm(x))
         x = add_scaled_residual(&x, &ffn_forward(&layer.ffn2, &x), 0.5);
+        let t4 = std::time::Instant::now();
         // final_norm
-        layer.final_norm.apply(&x)
+        let out = layer.final_norm.apply(&x);
+        let t5 = std::time::Instant::now();
+        if profile {
+            eprintln!(
+                "  block: ffn1 {:>4.0}μs · attn {:>5.0}μs · conv {:>5.0}μs · ffn2 {:>4.0}μs · ln {:>3.0}μs",
+                t1.duration_since(t0).as_secs_f32() * 1e6,
+                t2.duration_since(t1).as_secs_f32() * 1e6,
+                t3.duration_since(t2).as_secs_f32() * 1e6,
+                t4.duration_since(t3).as_secs_f32() * 1e6,
+                t5.duration_since(t4).as_secs_f32() * 1e6,
+            );
+        }
+        out
     }
 
     /// Cache-aware Conformer forward over a **post-subsampling** chunk.
