@@ -73,6 +73,13 @@ pub struct ParakeetConfig {
     /// Tensor-name prefix for the joint network.  110m uses `tdt_joint_`
     /// (separate label_proj + duration_proj heads); 0.6b uses `joint_`.
     pub joint_prefix: &'static str,
+    /// **xscaling** — multiply subsampling output by `sqrt(d_model)` before
+    /// the Conformer blocks. NeMo FastConformer default is `true`; without
+    /// it, the post-subsampling magnitudes are off by ~22-32× which collapses
+    /// the attention softmax to near-uniform. 0.6b models need this; 110m
+    /// also was trained with it (true in the base config) but apparently
+    /// tolerates the mismatch better empirically.
+    pub xscaling: bool,
 }
 
 impl ParakeetConfig {
@@ -97,6 +104,7 @@ impl ParakeetConfig {
         has_tdt: true,
         has_ctc: true,
         joint_prefix: "tdt_joint_",
+        xscaling: true,
     };
 
     /// `nvidia/parakeet-tdt-0.6b-v2` — English TDT, **128-mel**, 600 M params.
@@ -123,6 +131,7 @@ impl ParakeetConfig {
         has_tdt: true,
         has_ctc: false,
         joint_prefix: "joint_",
+        xscaling: true,
     };
 
     /// `nvidia/parakeet-tdt-0.6b-v3` — multilingual, 128-mel, 600 M params.
@@ -147,6 +156,7 @@ impl ParakeetConfig {
         has_tdt: true,
         has_ctc: false,
         joint_prefix: "joint_",
+        xscaling: true,
     };
 
     /// `nvidia/parakeet-rnnt-0.6b` — English RNNT, 80-mel, 600 M params.
@@ -170,6 +180,7 @@ impl ParakeetConfig {
         has_tdt: false,
         has_ctc: false,
         joint_prefix: "joint_",
+        xscaling: true,
     };
 
     /// Subsampling stem projection's input dimension:
@@ -937,15 +948,26 @@ impl Parakeet {
     /// Subsampling stem (3× stride-2 conv) + 17 × Conformer block.
     pub fn encode(&self, mel: &[Vec<f32>]) -> Vec<Vec<f32>> {
         // ── 1. Subsampling: [T, 80] → [T/8, d_model] ──
-        let seq = self.forward_subsampling(mel);
-        let mut x = seq;
+        let mut x = self.forward_subsampling(mel);
+
+        // ── 1b. xscaling: multiply by sqrt(d_model) — matches NeMo
+        // FastConformer's encoder.xscaling=true setting. Without this, the
+        // post-subsampling magnitudes are off vs training by ~22-32×.
+        if self.cfg.xscaling {
+            let scale = (self.cfg.d_model as f32).sqrt();
+            for row in x.iter_mut() {
+                for v in row.iter_mut() {
+                    *v *= scale;
+                }
+            }
+        }
 
         // ── 2. Sinusoidal positional embeddings (Transformer-XL: 2L-1 positions) ──
         let t_seq = x.len();
         let d_model = self.cfg.d_model;
         let pos_emb = sinusoidal_pos_emb_xl(t_seq, d_model);
 
-        // ── 3. 17 × Conformer block ──
+        // ── 3. N × Conformer block ──
         for layer in &self.layers {
             x = self.forward_conformer_block(x, layer, &pos_emb);
         }
@@ -1050,6 +1072,17 @@ impl Parakeet {
     ) -> Vec<Vec<f32>> {
         assert_eq!(cache.blocks.len(), self.layers.len(), "cache layer count mismatch");
         let mut x: Vec<Vec<f32>> = chunk.to_vec();
+        // xscaling: same multiplicative scale as `encode()`. Caller passes
+        // raw post-subsampling features; we apply the scale here so the
+        // streaming path doesn't have to remember.
+        if self.cfg.xscaling {
+            let scale = (self.cfg.d_model as f32).sqrt();
+            for row in x.iter_mut() {
+                for v in row.iter_mut() {
+                    *v *= scale;
+                }
+            }
+        }
         for (layer, block_cache) in self.layers.iter().zip(cache.blocks.iter_mut()) {
             x = self.forward_conformer_block_cached(
                 x,
