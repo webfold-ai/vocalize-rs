@@ -843,6 +843,50 @@ mod tests {
         );
     }
 
+    /// **End-to-end on real audio.** Load whisper-tiny.en + the whisper filterbank,
+    /// compute the log-mel of JFK, run the full encoder + autoregressive decoder,
+    /// print the generated BPE token IDs and wall time. With correct mel features,
+    /// the tokens should be ENGLISH BPE ids (no detokeniser yet — that's the next
+    /// commit). Asserts every token is in-vocab and the loop terminates.
+    #[test]
+    fn jfk_end_to_end_real_audio() {
+        let model_path = "models/whisper-tiny.en/model.safetensors";
+        let fb_path = "models/whisper-tiny.en/melfilters.bytes";
+        let wav_path = "samples/jfk.wav";
+        if !std::path::Path::new(model_path).exists()
+            || !std::path::Path::new(fb_path).exists()
+            || !std::path::Path::new(wav_path).exists()
+        {
+            eprintln!("skipped: missing whisper-tiny.en or JFK assets");
+            return;
+        }
+        let t_load = std::time::Instant::now();
+        let w = WhisperRotor::load(model_path).expect("load whisper");
+        let mel_fe = crate::whisper_mel::WhisperMel::load(fb_path).expect("load mel filters");
+        let dt_load = t_load.elapsed();
+
+        let wav = crate::audio::read_audio_16k_mono(wav_path).expect("read jfk.wav");
+        let t_mel = std::time::Instant::now();
+        let mel = mel_fe.logmel(&wav);
+        let dt_mel = t_mel.elapsed();
+        assert_eq!(mel.len(), 3000, "mel must be 3000 frames (30 s pad)");
+
+        let t_run = std::time::Instant::now();
+        let tokens = w.transcribe_tokens(&mel, /*max_new_tokens=*/ 60);
+        let dt_run = t_run.elapsed();
+
+        for &tok in &tokens {
+            assert!((tok as usize) < w.cfg.vocab_size);
+        }
+        eprintln!(
+            "JFK end-to-end: load {:.0} ms · mel {:.0} ms · transcribe {:.0} ms",
+            dt_load.as_secs_f32() * 1e3,
+            dt_mel.as_secs_f32() * 1e3,
+            dt_run.as_secs_f32() * 1e3,
+        );
+        eprintln!("tokens ({} generated): {:?}", tokens.len(), tokens);
+    }
+
     /// Decoder forward end-to-end on real weights: encode a tiny mel, run the
     /// autoregressive loop for a few tokens, verify shape + all-finite logits.
     /// Doesn't check transcript content — that needs whisper-correct mel features

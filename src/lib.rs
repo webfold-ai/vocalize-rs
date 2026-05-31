@@ -27,3 +27,7 @@ pub mod streaming;
 /// whisper-tiny.en weights, loaded onto the rotor architecture (reexpression: same
 /// matrices, attention recurrence form). See module docs for the design.
 pub mod whisper_rotor;
+
+/// Whisper-correct log-mel feature extractor (their filterbank, log10 norm,
+/// 30-s pad). Required for accuracy from the whisper-tiny.en weights.
+pub mod whisper_mel;
