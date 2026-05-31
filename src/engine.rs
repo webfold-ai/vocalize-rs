@@ -364,17 +364,25 @@ pub enum ParakeetDecoder {
     Ctc,
 }
 
-/// NVIDIA's parakeet-tdt_ctc-110m on the same INT8+AVX-VNNI+Rayon substrate as
+/// NVIDIA's parakeet on the same INT8+AVX-VNNI+Rayon substrate as
 /// `WhisperRotorEngine`. Default decoder is the TDT head (prediction LSTM +
 /// joint network + duration-aware emit); the CTC head is available via
-/// `with_decoder(ParakeetDecoder::Ctc)`. Punctuation/casing quality is
-/// noticeably better than whisper-tiny.en's; encoder cost scales with
-/// parameter count (~3× tiny.en).
+/// `with_decoder(ParakeetDecoder::Ctc)`. Default config is the 110m
+/// (`ParakeetConfig::TDT_CTC_110M`); 600m variants are available via
+/// `load_from_dir_with_config`.
 ///
-/// Like `WhisperRotorEngine`, `push_audio` accumulates samples; `finalize`
-/// runs the full pipeline. Single-utterance granularity — there is no
-/// frame-incremental form yet (FastConformer attends across the whole
-/// sequence inside each block).
+/// **Streaming model.** Like `WhisperRotorEngine`, `push_audio` accumulates
+/// samples; `finalize` runs the full pipeline. This satisfies the
+/// `SttEngine` streaming interface (works with `--mic` and `--stream-bench`),
+/// but it is **utterance-at-a-time, not frame-incremental**. The default
+/// FastConformer attends across the whole sequence inside each block, and
+/// the 110m / 600m TDT models were trained that way — so cache-aware
+/// chunked attention would degrade quality on these weights.
+///
+/// For true frame-incremental streaming, NeMo provides streaming-trained
+/// FastConformer variants (EOU, Nemotron) — see `docs/STREAMING.md`. The
+/// substrate (per-block KV cache, conv-module cache, subsampling cache) is
+/// not yet implemented here; this is the next streaming milestone.
 pub struct ParakeetEngine {
     model: crate::parakeet::Parakeet,
     vocab: crate::parakeet::ParakeetVocab,
