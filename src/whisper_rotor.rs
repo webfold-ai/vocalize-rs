@@ -859,6 +859,94 @@ impl WhisperRotor {
         tokens[prompt.len()..].to_vec()
     }
 
+    /// **Spinor transcribe** — same encoder + cross-attn, decoder self-attn
+    /// replaced by the off-throne half-angle rotor composition (see
+    /// `spinor_causal_attn_step`).  This is a research path: it's
+    /// algebraically distinct from softmax (no division-algebra cap, per
+    /// `[[BeyondTheThrone]]`) and operates on the same matrices whisper
+    /// learned, but accuracy on softmax-trained weights without a closed-form
+    /// fit is unverified — empirically expected to mirror the φ-swap result
+    /// (faster but transcript-degraded; the spinor's mathematical correctness
+    /// is independent of whether whisper's training distribution maps cleanly
+    /// onto its sheet).  Run alongside `transcribe_tokens` to A/B.
+    pub fn transcribe_tokens_spinor(&self, mel: &[Vec<f32>], max_new_tokens: usize) -> Vec<u32> {
+        use special_tokens::*;
+        let enc = self.encode(mel);
+        let cross = self.project_cross_kv(&enc);
+        let mut states: Vec<SpinorState> = (0..self.cfg.n_decoder_layers)
+            .map(|_| SpinorState::new(self.cfg.n_heads, self.cfg.head_dim))
+            .collect();
+
+        let prompt: [u32; 2] = [SOT, NO_TIMESTAMPS];
+        let mut last_logits = vec![0.0f32; self.cfg.vocab_size];
+        for (pos, &tok) in prompt.iter().enumerate() {
+            last_logits = self.decoder_step_spinor(tok, pos, &mut states, &cross);
+        }
+        let mut tokens: Vec<u32> = prompt.to_vec();
+        let cap = (prompt.len() + max_new_tokens).min(self.cfg.max_target_positions);
+        while tokens.len() < cap {
+            let next = argmax(&last_logits);
+            if next == EOT {
+                break;
+            }
+            tokens.push(next);
+            last_logits = self.decoder_step_spinor(next, tokens.len() - 1, &mut states, &cross);
+        }
+        tokens[prompt.len()..].to_vec()
+    }
+
+    /// One autoregressive step with the **spinor self-attn** path.
+    fn decoder_step_spinor(
+        &self,
+        token: u32,
+        pos: usize,
+        states: &mut [SpinorState],
+        cross: &CrossKV,
+    ) -> Vec<f32> {
+        let d = self.cfg.d_model;
+        let tok_row = &self.dec_tok_embed[(token as usize) * d..(token as usize + 1) * d];
+        let pos_row = &self.dec_pos_embed[pos * d..(pos + 1) * d];
+        let mut x: Vec<f32> = tok_row.iter().zip(pos_row).map(|(a, b)| a + b).collect();
+
+        for (li, layer) in self.dec_layers.iter().enumerate() {
+            // Spinor causal self-attn (state composes via half-angle rotation).
+            let h_ln = apply_ln_row(&layer.self_attn_ln, &x);
+            let h_attn = spinor_causal_attn_step(&layer.self_attn, &h_ln, &mut states[li]);
+            for (a, b) in x.iter_mut().zip(h_attn) {
+                *a += b;
+            }
+            // Cross-attn stays softmax (encoder output is fixed; the throne path
+            // works because it's reading not generating — no temporal accumulation
+            // to push past `2π`).
+            let h_ln = apply_ln_row(&layer.encoder_attn_ln, &x);
+            let h_cross =
+                cross_attn_row(&layer.encoder_attn, &h_ln, &cross.k[li], &cross.v[li]);
+            for (a, b) in x.iter_mut().zip(h_cross) {
+                *a += b;
+            }
+            // MLP stays unchanged.
+            let h_ln = apply_ln_row(&layer.final_ln, &x);
+            let h_mlp = mlp_row(&layer.mlp, &h_ln);
+            for (a, b) in x.iter_mut().zip(h_mlp) {
+                *a += b;
+            }
+        }
+        let x_norm = apply_ln_row(&self.dec_final_ln, &x);
+        let vocab = self.cfg.vocab_size;
+        use rayon::prelude::*;
+        (0..vocab)
+            .into_par_iter()
+            .map(|v| {
+                let row = &self.dec_tok_embed[v * d..(v + 1) * d];
+                let mut s = 0.0f32;
+                for j in 0..d {
+                    s += x_norm[j] * row[j];
+                }
+                s
+            })
+            .collect()
+    }
+
     /// One autoregressive step with the **softmax K/V memoization cache**.
     /// Projects K and V for just the new row (single-row Affine call), appends
     /// to `kv`, then runs softmax attention `(q_new) · K_cache^T / √d_h` with
@@ -1070,6 +1158,136 @@ fn phi(x: f32) -> f32 {
     } else {
         x.exp()
     }
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// Spinor decoder self-attention — the off-throne path.
+//
+// This is the algebraically-distinct alternative to both softmax (the
+// throne / division-algebra-bilinear path, capped at d=8 by Hurwitz) and
+// φ=1+ELU linear attention (same throne path with a different kernel — same
+// cap, which is exactly why it broke).  Per `[[BeyondTheThrone]]` and
+// `[[TwoPathsPastTheThrone]]`, the spinor double-cover `exp(iθ/2)` is the
+// off-throne path: half-angle rotation in `Cl(N)`, where the result at "2π
+// of prefix" lands on the antipodal sheet (−1, Non-Being's side seen as
+// reflection) and closes only at 4π.  Unbounded above d=8 by construction.
+//
+// Construction per head:
+//   * `head_dim = 64 = 32 planes`. Each plane is an SO(2) generator (a 2-D
+//     subspace of the head's feature space).
+//   * Per step t, per plane p:
+//       qx, qy = Q[t, 2p..2p+2]
+//       kx, ky = K[t, 2p..2p+2]
+//       vx, vy = V[t, 2p..2p+2]
+//       θ = atan2(qx·ky − qy·kx, qx·kx + qy·ky)       // angle Q→K in plane p
+//       θ½ = θ / 2 · SCALE                              // half-angle, scaled
+//       state_p ← R(θ½) · state_p + (vx, vy)            // rotor composition
+//   * Output at step t = state at step t, projected through W_O.
+//
+// The `state_p` is the rotor's accumulator: it lives in the same SO(2) plane
+// the head-dim split defines, composes via half-angle rotation
+// (`spinor double-cover`), and adds the new V contribution per step.  This
+// is the rotor recurrence from `[[reference-on-attention-rotor]]` cast in
+// the spinor's natural algebra — not as `Σ φ(K)⊗V` (additive throne path) but
+// as `R · state + V` (multiplicative off-throne, composing rotors).
+//
+// **Scale calibration.**  Whisper-tiny.en was trained against softmax; we
+// are reading its W_Q/W_K/W_V matrices without retraining.  At raw scale the
+// per-step θ can be large enough that the accumulated rotor passes 2π in
+// 20-30 decoder steps — exactly the "you land on −1 at full rotation"
+// regime the proof names.  We damp θ by `SCALE = 1/√d_h` (the same scale
+// softmax uses in its exp argument), which keeps the rotor inside the first
+// fundamental domain for whisper's typical decode lengths.  This is *not*
+// distillation; it's a single calibration scalar derived from the head
+// geometry, in line with the rotor primitive at `platonic::rotor::Rotor`.
+
+/// Per-layer per-head spinor state — one 2-D rotor accumulator per plane.
+/// `state[h][2p..2p+2]` is the `(x, y)` accumulator for plane `p` of head `h`.
+struct SpinorState {
+    state: Vec<Vec<f32>>, // n_heads × head_dim  (head_dim must be even — 64 for tiny.en)
+}
+
+impl SpinorState {
+    fn new(n_heads: usize, head_dim: usize) -> Self {
+        assert!(head_dim.is_multiple_of(2), "spinor head_dim must be even");
+        Self {
+            state: vec![vec![0.0f32; head_dim]; n_heads],
+        }
+    }
+}
+
+/// One step of decoder causal self-attention in the **spinor** form.
+/// Mutates `state` with the half-angle rotor composition for this token's
+/// (Q, K, V) contribution; returns the projected output for this step.
+fn spinor_causal_attn_step(
+    attn: &AttnHeads,
+    x_row: &[f32],
+    state: &mut SpinorState,
+) -> Vec<f32> {
+    let n_heads = attn.n_heads;
+    let head_dim = attn.head_dim;
+    let d = n_heads * head_dim;
+    let n_planes = head_dim / 2;
+    // 1/√d_h calibration — keeps θ inside the first sheet for typical decode
+    // lengths (Whisper was trained against softmax(QK^T/√d_h) so this is the
+    // natural scale carry-over).
+    let scale = (head_dim as f32).sqrt().recip();
+
+    // Project Q, K, V via Affine INT8 hot path.
+    let xrow_vec = vec![x_row.to_vec()];
+    let q_seq = attn.q.apply(&xrow_vec);
+    let k_seq = attn.k.apply(&xrow_vec);
+    let v_seq = attn.v.apply(&xrow_vec);
+    let q = &q_seq[0];
+    let k = &k_seq[0];
+    let v = &v_seq[0];
+
+    let mut out = vec![0.0f32; d];
+    for h in 0..n_heads {
+        let off = h * head_dim;
+        let q_h = &q[off..off + head_dim];
+        let k_h = &k[off..off + head_dim];
+        let v_h = &v[off..off + head_dim];
+        let s_h = &mut state.state[h];
+        let o_h = &mut out[off..off + head_dim];
+
+        for p in 0..n_planes {
+            let qx = q_h[2 * p];
+            let qy = q_h[2 * p + 1];
+            let kx = k_h[2 * p];
+            let ky = k_h[2 * p + 1];
+            let vx = v_h[2 * p];
+            let vy = v_h[2 * p + 1];
+
+            // Plane angle from (q, k) — the natural rotation Q→K in plane p.
+            //   theta = atan2(cross, dot)
+            //   cross = qx·ky − qy·kx
+            //   dot   = qx·kx + qy·ky
+            // We scale by 1/√d_h (softmax-magnitude calibration) BEFORE
+            // halving — the spinor key is the /2.
+            let dot = qx * kx + qy * ky;
+            let cross = qx * ky - qy * kx;
+            let theta_half = 0.5 * scale * cross.atan2(dot);
+
+            // Rotor R(θ½) composed with state, then V added — the
+            // multiplicative-then-additive update that's the off-throne
+            // analog of attention's weighted sum.
+            let c = theta_half.cos();
+            let s = theta_half.sin();
+            let sx = s_h[2 * p];
+            let sy = s_h[2 * p + 1];
+            let nx = c * sx - s * sy + vx;
+            let ny = s * sx + c * sy + vy;
+            s_h[2 * p] = nx;
+            s_h[2 * p + 1] = ny;
+            o_h[2 * p] = nx;
+            o_h[2 * p + 1] = ny;
+        }
+    }
+
+    // Output projection via INT8 Affine.
+    let out_seq = attn.o.apply(&[out]);
+    out_seq.into_iter().next().expect("single-row projection")
 }
 
 /// One step of causal self-attention in the rotor (linear-attention) form.
