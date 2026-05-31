@@ -55,10 +55,17 @@ fn main() -> anyhow::Result<()> {
     }
 }
 
-/// Transcribe an audio file and report latency / realtime factor.
+/// Transcribe an audio file and report latency / realtime factor. With
+/// `VOCALIZE_PROFILE=1` set, also reports the per-stage breakdown (decode,
+/// push, finalize) so optimisation effort lands on the actual hot path.
 fn run_file(eng: &mut dyn SttEngine, path: &str) -> anyhow::Result<()> {
+    let profile = std::env::var("VOCALIZE_PROFILE").as_deref() == Ok("1");
     println!("Audio:  {path}");
+
+    let t_decode = Instant::now();
     let signal = audio::read_audio_16k_mono(path)?;
+    let dt_decode = t_decode.elapsed();
+
     let secs = signal.len() as f32 / 16_000.0;
     println!(
         "Loaded: {} samples ({:.2}s @ 16 kHz mono)\n",
@@ -67,12 +74,17 @@ fn run_file(eng: &mut dyn SttEngine, path: &str) -> anyhow::Result<()> {
     );
 
     let t0 = Instant::now();
+    let t_push = Instant::now();
     for chunk in signal.chunks(16_000) {
         let _ = eng.push_audio(chunk);
     }
-    let transcript = eng.finalize();
-    let dt = t0.elapsed();
+    let dt_push = t_push.elapsed();
 
+    let t_final = Instant::now();
+    let transcript = eng.finalize();
+    let dt_final = t_final.elapsed();
+
+    let dt = t0.elapsed();
     println!(
         "Transcribed {:.2}s of audio in {:.0} ms  →  {:.1}x realtime (RTF {:.3}).",
         secs,
@@ -80,6 +92,23 @@ fn run_file(eng: &mut dyn SttEngine, path: &str) -> anyhow::Result<()> {
         secs / dt.as_secs_f32(),
         dt.as_secs_f32() / secs,
     );
+    if profile {
+        let pct = |x: std::time::Duration| 100.0 * x.as_secs_f32() / dt.as_secs_f32();
+        println!(
+            "  ┌ decode (transcode/hound):  {:>6.1} ms",
+            dt_decode.as_secs_f32() * 1e3
+        );
+        println!(
+            "  ├ push_audio (no-op buffer): {:>6.1} ms  ({:>4.1}% of inference)",
+            dt_push.as_secs_f32() * 1e3,
+            pct(dt_push)
+        );
+        println!(
+            "  └ finalize (mel→rotor→ctc):  {:>6.1} ms  ({:>4.1}% of inference)",
+            dt_final.as_secs_f32() * 1e3,
+            pct(dt_final)
+        );
+    }
     println!("\nTranscript:\n  {transcript:?}");
     Ok(())
 }

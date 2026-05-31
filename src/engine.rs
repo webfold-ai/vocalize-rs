@@ -92,9 +92,26 @@ impl SttEngine for AcousticEngine {
         format!("[buffered {} frames]", self.fe.n_frames(self.buf.len()))
     }
     fn finalize(&mut self) -> String {
+        let profile = std::env::var("VOCALIZE_PROFILE").as_deref() == Ok("1");
+        let t = std::time::Instant::now();
         let feats = self.fe.logmel(&self.buf);
+        let dt_mel = t.elapsed();
+        let t = std::time::Instant::now();
         let logits = self.model.forward(&feats);
+        let dt_rotor = t.elapsed();
+        let t = std::time::Instant::now();
         let text = ctc_greedy_decode(&logits);
+        let dt_ctc = t.elapsed();
+        if profile {
+            let total = dt_mel + dt_rotor + dt_ctc;
+            let pct = |x: std::time::Duration| 100.0 * x.as_secs_f32() / total.as_secs_f32().max(1e-9);
+            eprintln!(
+                "    [finalize stages] logmel {:>6.1} ms ({:>4.1}%) · rotor.forward {:>6.1} ms ({:>4.1}%) · ctc.greedy {:>6.1} ms ({:>4.1}%)",
+                dt_mel.as_secs_f32() * 1e3, pct(dt_mel),
+                dt_rotor.as_secs_f32() * 1e3, pct(dt_rotor),
+                dt_ctc.as_secs_f32() * 1e3, pct(dt_ctc),
+            );
+        }
         self.buf.clear();
         text
     }
