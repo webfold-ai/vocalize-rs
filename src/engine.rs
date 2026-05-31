@@ -528,7 +528,7 @@ impl SttEngine for ParakeetStreamingEngine {
         // Compute mel on the current audio buffer. We use the streaming
         // SubsamplingCache to track how many post-subsampling frames we've
         // already pushed through the encoder.
-        let mel = crate::parakeet::parakeet_logmel(&self.audio_buf);
+        let mel = crate::parakeet::parakeet_logmel_n(&self.audio_buf, self.model.cfg.n_mels);
         // The subsampling cache appends `mel` and emits any new post-sub
         // frames whose left context is stable.
         // To avoid double-appending mel frames, we drain the audio buffer
@@ -551,7 +551,7 @@ impl SttEngine for ParakeetStreamingEngine {
         // Flush any remaining mel + post-sub frames + force the TDT to emit
         // its tail.
         if !self.audio_buf.is_empty() {
-            let mel = crate::parakeet::parakeet_logmel(&self.audio_buf);
+            let mel = crate::parakeet::parakeet_logmel_n(&self.audio_buf, self.model.cfg.n_mels);
             let total_mel_before = self.sub_cache.mel_buffer.len();
             let new_mel = if mel.len() > total_mel_before {
                 mel[total_mel_before..].to_vec()
@@ -687,7 +687,7 @@ impl SttEngine for ParakeetEngine {
         let signal = std::mem::take(&mut self.buf);
 
         let t = std::time::Instant::now();
-        let mel = crate::parakeet::parakeet_logmel(&signal);
+        let mel = crate::parakeet::parakeet_logmel_n(&signal, self.model.cfg.n_mels);
         let dt_mel = t.elapsed();
 
         let t = std::time::Instant::now();

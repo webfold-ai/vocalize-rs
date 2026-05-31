@@ -70,6 +70,9 @@ pub struct ParakeetConfig {
     pub num_lstm_layers: usize,     // 1 (110m), 2 (0.6b)
     pub has_tdt: bool,              // false for pure RNNT (no duration head)
     pub has_ctc: bool,              // true for the hybrid 110m TDT-CTC; false for pure TDT/RNNT
+    /// Tensor-name prefix for the joint network.  110m uses `tdt_joint_`
+    /// (separate label_proj + duration_proj heads); 0.6b uses `joint_`.
+    pub joint_prefix: &'static str,
 }
 
 impl ParakeetConfig {
@@ -93,6 +96,7 @@ impl ParakeetConfig {
         num_lstm_layers: 1,
         has_tdt: true,
         has_ctc: true,
+        joint_prefix: "tdt_joint_",
     };
 
     /// `nvidia/parakeet-tdt-0.6b-v3` — multilingual, 128-mel, 600 M params.
@@ -116,6 +120,7 @@ impl ParakeetConfig {
         num_lstm_layers: 2,
         has_tdt: true,
         has_ctc: false,
+        joint_prefix: "joint_",
     };
 
     /// `nvidia/parakeet-rnnt-0.6b` — English RNNT, 80-mel, 600 M params.
@@ -138,6 +143,7 @@ impl ParakeetConfig {
         num_lstm_layers: 2,
         has_tdt: false,
         has_ctc: false,
+        joint_prefix: "joint_",
     };
 
     /// Subsampling stem projection's input dimension:
@@ -531,11 +537,22 @@ impl Parakeet {
         }
         let tdt_pred = TdtPrediction { embed, cells };
 
-        // ── Joint network ── (duration head omitted for pure-RNNT configs)
+        // ── Joint network ──
+        // 110m has separate `label_proj_` + `duration_proj_` heads under the
+        // `tdt_joint_` prefix.  TDT-0.6b uses the same split under `joint_`.
+        // Pure RNNT (rnnt-0.6b) collapses them into a single `out_proj_`
+        // (full vocab; no duration head). For RNNT we load out_proj_ into
+        // the label_proj slot and leave duration_proj = None.
+        let jp = cfg.joint_prefix;
+        let label_proj_name = if cfg.has_tdt {
+            format!("{jp}.label_proj_")
+        } else {
+            format!("{jp}.out_proj_")
+        };
         let duration_proj = if cfg.has_tdt {
             Some(build_affine(
                 &st,
-                "tdt_joint_.duration_proj_",
+                &format!("{jp}.duration_proj_"),
                 cfg.tdt_joint_dim,
                 cfg.tdt_n_durations,
                 true,
@@ -544,9 +561,9 @@ impl Parakeet {
             None
         };
         let tdt_joint = TdtJoint {
-            enc_proj:      build_affine(&st, "tdt_joint_.enc_proj_",      cfg.d_model,       cfg.tdt_joint_dim, true)?,
-            pred_proj:     build_affine(&st, "tdt_joint_.pred_proj_",     h,                 cfg.tdt_joint_dim, true)?,
-            label_proj:    build_affine(&st, "tdt_joint_.label_proj_",    cfg.tdt_joint_dim, cfg.vocab_size,    true)?,
+            enc_proj:      build_affine(&st, &format!("{jp}.enc_proj_"),  cfg.d_model,       cfg.tdt_joint_dim, true)?,
+            pred_proj:     build_affine(&st, &format!("{jp}.pred_proj_"), h,                 cfg.tdt_joint_dim, true)?,
+            label_proj:    build_affine(&st, &label_proj_name,            cfg.tdt_joint_dim, cfg.vocab_size,    true)?,
             duration_proj,
         };
 
@@ -742,7 +759,13 @@ pub const PARAKEET_LOG_GUARD: f32 = 5.960_464_5e-8;
 /// `1e-10` floor our whisper front-end uses, which slightly perturbs the
 /// silence frames the encoder sees and matters for short utterances.
 pub fn parakeet_logmel(signal: &[f32]) -> Vec<Vec<f32>> {
-    let fe = crate::dsp::MelFrontend::new_16k_mels(80);
+    parakeet_logmel_n(signal, 80)
+}
+
+/// Same as [`parakeet_logmel`] but with an explicit mel-bin count — needed
+/// for the 600m-v3 multilingual variant (128 bins instead of 80).
+pub fn parakeet_logmel_n(signal: &[f32], n_mels: usize) -> Vec<Vec<f32>> {
+    let fe = crate::dsp::MelFrontend::new_16k_mels(n_mels);
     let mut x = fe.logmel(signal);
     let t = x.len();
     if t == 0 {
