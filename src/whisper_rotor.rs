@@ -61,6 +61,18 @@ impl LinAffine {
             Self::Vnni(a) => a.out_dim,
         }
     }
+
+    /// Single-row apply: `out[..out_dim] = self · x + bias`. Avoids the
+    /// per-call `[x.to_vec()]` clone + result `Vec<Vec<f32>>` allocation that
+    /// the batch `apply` incurs for one-row callers (e.g. autoregressive
+    /// decoders). The caller pre-allocates `out`.
+    pub fn frame(&self, x: &[f32], out: &mut [f32]) {
+        match self {
+            Self::Int8(a) => a.frame(x, out),
+            Self::Q4_0(a) => a.frame(x, out),
+            Self::Vnni(a) => a.frame(x, out),
+        }
+    }
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -555,6 +567,13 @@ unsafe fn gelu_row_avx2(row: *mut f32, n: usize) {
 // `head_dim`-wide axpy `out += w · v_s` for the weighted sum.  head_dim is 64
 // for whisper-tiny.en — exactly 8 AVX2 f32 lanes — so the SIMD form is one
 // `_mm256_loadu_ps` + `_mm256_fmadd_ps` per chunk, four chunks, scalar tail.
+
+/// Public re-export of the in-module `dot_f32` for callers outside this module
+/// (parakeet's LSTM step is the second consumer; same SIMD path).
+#[inline]
+pub fn dot_f32_pub(a: &[f32], b: &[f32], n: usize) -> f32 {
+    dot_f32(a, b, n)
+}
 
 /// `Σ_i a[i] · b[i]` for `n` f32 elements.  AVX2+FMA fast path, scalar fallback.
 #[inline]

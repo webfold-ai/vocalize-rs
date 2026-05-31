@@ -632,6 +632,9 @@ pub fn tdt_greedy_decode(model: &Parakeet, enc: &[Vec<f32>]) -> Vec<u32> {
     let cfg = &model.cfg;
     let blank = cfg.blank_id;
     let hidden = cfg.tdt_pred_hidden;
+    let joint_dim = cfg.tdt_joint_dim;
+    let vocab = cfg.vocab_size;
+    let n_dur = cfg.tdt_n_durations;
     let total_frames = enc.len();
     let mut out: Vec<u32> = Vec::with_capacity(total_frames / 2);
 
@@ -641,7 +644,16 @@ pub fn tdt_greedy_decode(model: &Parakeet, enc: &[Vec<f32>]) -> Vec<u32> {
     // LSTM state — single-cell, zero-initialised per utterance.
     let mut h = vec![0.0f32; hidden];
     let mut c = vec![0.0f32; hidden];
+    let mut h_save = vec![0.0f32; hidden];
+    let mut c_save = vec![0.0f32; hidden];
     let mut last_token: u32 = blank;
+
+    // Scratch buffers (re-used across every emit attempt — saves ~30·N
+    // small-Vec allocations on a JFK-length utterance).
+    let mut pred_t = vec![0.0f32; joint_dim];
+    let mut joint = vec![0.0f32; joint_dim];
+    let mut label_logits = vec![0.0f32; vocab];
+    let mut dur_logits = vec![0.0f32; n_dur];
 
     let mut t = 0usize;
     while t < total_frames {
@@ -650,23 +662,22 @@ pub fn tdt_greedy_decode(model: &Parakeet, enc: &[Vec<f32>]) -> Vec<u32> {
         let mut frame_advanced = false;
         for _sym in 0..TDT_MAX_SYMBOLS_PER_STEP {
             // Snapshot LSTM state so we can roll back if this turn was a blank.
-            let h_save = h.clone();
-            let c_save = c.clone();
+            h_save.copy_from_slice(&h);
+            c_save.copy_from_slice(&c);
 
             // Embedding lookup + LSTM step on the last emitted (or seed) token.
-            let embed_row =
-                &model.tdt_pred.embed[(last_token as usize) * hidden..((last_token as usize) + 1) * hidden];
+            let embed_row = &model.tdt_pred.embed
+                [(last_token as usize) * hidden..((last_token as usize) + 1) * hidden];
             lstm_step(&model.tdt_pred, embed_row, &mut h, &mut c);
 
             // Joint: relu(enc_proj_t + pred_proj(h)) → (label_logits, dur_logits)
-            let pred_t = apply_affine_vec(&model.tdt_joint.pred_proj, &h);
-            let mut joint = vec![0.0f32; pred_t.len()];
-            for k in 0..pred_t.len() {
+            model.tdt_joint.pred_proj.frame(&h, &mut pred_t);
+            for k in 0..joint_dim {
                 let v = enc_t[k] + pred_t[k];
                 joint[k] = if v > 0.0 { v } else { 0.0 };
             }
-            let label_logits = apply_affine_vec(&model.tdt_joint.label_proj, &joint);
-            let dur_logits = apply_affine_vec(&model.tdt_joint.duration_proj, &joint);
+            model.tdt_joint.label_proj.frame(&joint, &mut label_logits);
+            model.tdt_joint.duration_proj.frame(&joint, &mut dur_logits);
 
             let token_id = argmax(&label_logits) as u32;
             let dur_idx = argmax(&dur_logits);
@@ -675,8 +686,8 @@ pub fn tdt_greedy_decode(model: &Parakeet, enc: &[Vec<f32>]) -> Vec<u32> {
 
             if token_id == blank {
                 // Blank: roll back the LSTM step, advance time.
-                h = h_save;
-                c = c_save;
+                h.copy_from_slice(&h_save);
+                c.copy_from_slice(&c_save);
                 t += skip.max(1);
                 frame_advanced = true;
                 break;
@@ -707,34 +718,43 @@ pub fn tdt_greedy_decode(model: &Parakeet, enc: &[Vec<f32>]) -> Vec<u32> {
 /// `c' = σ(f)·c + σ(i)·tanh(g)`, `h' = σ(o)·tanh(c')`.
 ///
 /// `x` is the embedded last-token row (length H); `h`, `c` are mutated in
-/// place. Single-threaded (one step ≈ 3.2 M MACs at H=640 ⇒ ~0.5 ms cold);
-/// Rayon overhead would dominate for a 4·H=2560 row matmul.
+/// place. The two `[4·H, H]` matmuls run row-parallel via Rayon with an
+/// AVX2+FMA inner dot product — at H=640 each matmul is ~1.6 M MACs and
+/// the row-independent work fits Rayon's `par_chunks_mut` pattern.
 fn lstm_step(pred: &TdtPrediction, x: &[f32], h: &mut [f32], c: &mut [f32]) {
+    use rayon::prelude::*;
     let hh = h.len();
     debug_assert_eq!(x.len(), hh);
     debug_assert_eq!(c.len(), hh);
     let four_h = 4 * hh;
 
     let mut gates = vec![0.0f32; four_h];
+    // Snapshot h before mutating; the closures capture it as a borrow.
+    // We then read x and pre.input_proj_w / pre.hidden_proj_w inside each row.
+    let in_w = &pred.input_proj_w;
+    let in_b = &pred.input_proj_b;
+    let hd_w = &pred.hidden_proj_w;
+    let hd_b = pred.hidden_proj_b.as_deref();
+    let h_ro: &[f32] = h;
+    let x_ro: &[f32] = x;
 
-    // gates = input_proj_w · x + input_proj_b   (row-major [4H, H])
-    for r in 0..four_h {
-        let mut acc = pred.input_proj_b[r];
-        let row = &pred.input_proj_w[r * hh..(r + 1) * hh];
-        for k in 0..hh {
-            acc += row[k] * x[k];
-        }
-        gates[r] = acc;
-    }
-    // gates += hidden_proj_w · h (+ hidden_proj_b if present)
-    for r in 0..four_h {
-        let row = &pred.hidden_proj_w[r * hh..(r + 1) * hh];
-        let mut acc = pred.hidden_proj_b.as_ref().map(|b| b[r]).unwrap_or(0.0);
-        for k in 0..hh {
-            acc += row[k] * h[k];
-        }
-        gates[r] += acc;
-    }
+    // gates[r] = (input_proj_w[r,:] · x + input_proj_b[r])
+    //          + (hidden_proj_w[r,:] · h + hidden_proj_b[r])
+    // Row-parallel: each row is an independent (4H+H) f32 dot + bias add.
+    gates
+        .par_iter_mut()
+        .enumerate()
+        .for_each(|(r, gate)| {
+            let row_in = &in_w[r * hh..(r + 1) * hh];
+            let row_hd = &hd_w[r * hh..(r + 1) * hh];
+            let mut acc = in_b[r];
+            if let Some(b) = hd_b {
+                acc += b[r];
+            }
+            acc += crate::whisper_rotor::dot_f32_pub(row_in, x_ro, hh);
+            acc += crate::whisper_rotor::dot_f32_pub(row_hd, h_ro, hh);
+            *gate = acc;
+        });
 
     // Split into [i | f | g | o] and apply.
     for k in 0..hh {
@@ -746,15 +766,6 @@ fn lstm_step(pred: &TdtPrediction, x: &[f32], h: &mut [f32], c: &mut [f32]) {
         c[k] = cn;
         h[k] = o * cn.tanh();
     }
-}
-
-/// Apply a `LinAffine` to a single row vector (the matrix paths in `LinAffine`
-/// take `&[Vec<f32>]`). We avoid the per-call allocation in the hot path by
-/// rewrapping a one-element slice.
-fn apply_affine_vec(a: &LinAffine, x: &[f32]) -> Vec<f32> {
-    let wrapped = [x.to_vec()];
-    let out = a.apply(&wrapped);
-    out.into_iter().next().unwrap()
 }
 
 #[inline]
