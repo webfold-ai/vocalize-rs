@@ -384,6 +384,11 @@ pub struct ParakeetStreamingEngine {
     enc_cache: crate::parakeet::EncoderCache,
     /// LSTM state + cross-chunk decode cursor.
     tdt_state: crate::parakeet::TdtStreamingState,
+    /// Post-subsampling frames held back at the encoder input so their right
+    /// context (next chunk's frames) is available. Carries `att_context_right`
+    /// post-sub frames per call. At finalize they're flushed with whatever
+    /// right context is available (i.e., none beyond the utterance).
+    pending_post_sub: Vec<Vec<f32>>,
     /// Detokenised transcript so far.
     transcript: String,
 }
@@ -427,6 +432,7 @@ impl ParakeetStreamingEngine {
             sub_cache: crate::parakeet::SubsamplingCache::new(),
             enc_cache,
             tdt_state,
+            pending_post_sub: Vec::new(),
             transcript: String::new(),
         })
     }
@@ -434,16 +440,42 @@ impl ParakeetStreamingEngine {
     /// Append a chunk of new post-subsampling encoder frames to the cache,
     /// re-using `tdt_joint.enc_proj` once per chunk, then run streaming TDT.
     /// Returns the newly-detokenised text suffix (delta from prior call).
+    ///
+    /// **Right-context look-ahead.** With `att_context_right = R > 0`, we
+    /// hold back the last `R` post-sub frames per chunk so the *next* chunk
+    /// can provide their right context inside the same encoder call. Trade
+    /// `R × 80 ms` of additional latency for actual quality improvement —
+    /// queries at the chunk boundary see real future K/V instead of zero.
+    /// At `is_final = true`, the held-back frames are flushed (their right
+    /// context is whatever frames are still available — zero by default).
     fn process_post_sub(&mut self, new_post_sub: &[Vec<f32>], is_final: bool) -> String {
-        if new_post_sub.is_empty() && !is_final {
+        // Combine prior-call held-back frames with the new chunk; defer the
+        // last `att_right` frames (unless this is the final flush).
+        let mut combined: Vec<Vec<f32>> =
+            std::mem::take(&mut self.pending_post_sub);
+        combined.extend_from_slice(new_post_sub);
+        let att_right = self.enc_cache.att_context_right;
+        let (process_now, defer) = if is_final || att_right == 0 {
+            (combined, Vec::new())
+        } else if combined.len() > att_right {
+            let split = combined.len() - att_right;
+            let now = combined[..split].to_vec();
+            let later = combined[split..].to_vec();
+            (now, later)
+        } else {
+            // Not enough frames yet to safely process any — defer everything.
+            (Vec::new(), combined)
+        };
+        self.pending_post_sub = defer;
+        if process_now.is_empty() && !is_final {
             return String::new();
         }
-        if !new_post_sub.is_empty() {
+        if !process_now.is_empty() {
             // Run the cache-aware Conformer encoder on the new post-sub
             // frames; updates `self.enc_cache` in place.
             let new_enc = self
                 .model
-                .encode_chunked_post_sub(new_post_sub, &mut self.enc_cache);
+                .encode_chunked_post_sub(&process_now, &mut self.enc_cache);
             // Project to the joint network's encoder dim once per chunk.
             let enc_proj = self.model.tdt_joint.enc_proj.apply(&new_enc);
             // Streaming TDT decode over the new encoder-projected frames.
@@ -532,22 +564,28 @@ impl SttEngine for ParakeetStreamingEngine {
         let tail = self.sub_cache.flush(&self.model);
         let _ = self.process_post_sub(&tail, true);
         let out = self.transcript.clone();
-        // Reset for next utterance.
+        // Reset for next utterance — preserve the configured att_left/att_right.
+        let att_left = self.enc_cache.att_context_left;
+        let att_right = self.enc_cache.att_context_right;
         self.audio_buf.clear();
         self.sub_cache.reset();
         self.enc_cache =
-            crate::parakeet::EncoderCache::new(&self.model.cfg, usize::MAX, 0);
+            crate::parakeet::EncoderCache::new(&self.model.cfg, att_left, att_right);
         self.tdt_state = crate::parakeet::TdtStreamingState::new(&self.model.cfg);
+        self.pending_post_sub.clear();
         self.transcript.clear();
         out
     }
 
     fn reset(&mut self) {
+        let att_left = self.enc_cache.att_context_left;
+        let att_right = self.enc_cache.att_context_right;
         self.audio_buf.clear();
         self.sub_cache.reset();
         self.enc_cache =
-            crate::parakeet::EncoderCache::new(&self.model.cfg, usize::MAX, 0);
+            crate::parakeet::EncoderCache::new(&self.model.cfg, att_left, att_right);
         self.tdt_state = crate::parakeet::TdtStreamingState::new(&self.model.cfg);
+        self.pending_post_sub.clear();
         self.transcript.clear();
     }
 }
