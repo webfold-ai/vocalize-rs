@@ -46,3 +46,8 @@ pub mod q4_0;
 /// AVX-VNNI INT8×INT8 matmul (`VPDPBUSD`) with per-frame activation quant.
 /// Whisper.cpp's hidden edge on Alder Lake+.
 pub mod vnni;
+
+/// Parakeet TDT-CTC-110M FastConformer model on our INT8+VNNI substrate.
+/// Loader + Config + SentencePiece detokeniser + CTC greedy decode; encoder
+/// forward is scaffolded (next-session work).
+pub mod parakeet;
