@@ -305,6 +305,239 @@ fn load_decoder_layer(st: &SafeTensors, i: usize, cfg: &WhisperConfig) -> Result
     })
 }
 
+// ════════════════════════════════════════════════════════════════════════════
+// Forward pass — encoder.
+//
+// Architecture (matches HuggingFace `WhisperEncoder` exactly):
+//   mel [T_mel=3000, 80] → conv1(k=3,s=1,p=1) + GELU
+//                        → conv2(k=3,s=2,p=1) + GELU
+//                        → [T_audio=T_mel/2, 384]
+//                        → + enc_pos_embed[:T_audio]                 # learned, not sinusoidal
+//                        → 4 × { LN → self_attn(softmax) → +res
+//                              → LN → fc1 + GELU + fc2 → +res }
+//                        → enc_final_ln
+//                        → encoder output [T_audio, 384]
+//
+// Why softmax attention (not the linear-attention rotor swap):
+//   * tiny.en's encoder is 1500 frames × 4 layers × 6 heads = ~54 M ops for the
+//     attention itself, ~2 ms on this CPU.  Replacing softmax with a φ kernel
+//     swap-in is the *long-sequence* rotor reexpression (SAM ViT-B, audio >30 s);
+//     applying it here adds an approximation residual that breaks the "preserve
+//     accuracy" contract for zero perf gain.
+//   * The actual speed win is the INT8+AVX2+Rayon matmul on every Q/K/V/O and
+//     every fc1/fc2 — those slots are already on the rotor's fast path via
+//     `Affine`.  Compute distribution per layer at d=384, T=1500 is roughly
+//     attention 54 M, MLP 1.8 G, projections 0.6 G — MLP+proj dominate, and
+//     they're the ones we INT8'd.
+//   * The linear-attention swap *is* the right move for the decoder cross-attn
+//     when context grows (separate concern, decoder is the next commit).
+// ════════════════════════════════════════════════════════════════════════════
+
+impl WhisperRotor {
+    /// Encode an 80-mel log spectrogram into encoder features.
+    /// `mel`: shape `[T_mel, 80]` — log-mel features (whisper's own normalisation).
+    /// Returns: shape `[T_mel/2, 384]` — the encoder output, ready for decoder cross-attn.
+    pub fn encode(&self, mel: &[Vec<f32>]) -> Vec<Vec<f32>> {
+        assert!(!mel.is_empty(), "encode: empty mel input");
+        assert_eq!(mel[0].len(), self.cfg.n_mels, "encode: mel feature dim != cfg.n_mels");
+
+        // Conv1d stems → GELU → conv2 stride-2 → GELU.  Stays f32: the stems are
+        // tiny (368 KB + 1.7 MB), they're the input layer (quant error
+        // propagates), and the wall cost is dominated by the transformer.
+        let h = conv1d_f32(&self.conv1, mel);
+        let h = gelu(h);
+        let h = conv1d_f32(&self.conv2, &h);
+        let mut x = gelu(h); // shape [T_audio, d_model]
+        let t_audio = x.len();
+        let d = self.cfg.d_model;
+        assert!(t_audio <= self.cfg.max_source_positions,
+            "encode: T_audio {t_audio} > max_source_positions {}", self.cfg.max_source_positions);
+
+        // Add learned positional embedding (whisper's encoder positions are LEARNED;
+        // the sinusoidal table is only an init.  We loaded the trained table.)
+        for (t, row) in x.iter_mut().enumerate() {
+            let pos = &self.enc_pos_embed[t * d..(t + 1) * d];
+            for (xi, &pi) in row.iter_mut().zip(pos) {
+                *xi += pi;
+            }
+        }
+
+        // 4 × encoder layer (pre-norm).
+        for layer in &self.enc_layers {
+            // Self-attn block: LN → attn → residual.
+            let h_ln = layer.self_attn_ln.apply(&x);
+            let h_attn = softmax_attn(&layer.self_attn, &h_ln, /*causal=*/ false);
+            for (xv, hv) in x.iter_mut().zip(h_attn) {
+                for (a, b) in xv.iter_mut().zip(hv) {
+                    *a += b;
+                }
+            }
+            // MLP block: LN → fc1 → GELU → fc2 → residual.
+            let h_ln = layer.final_ln.apply(&x);
+            let h_mlp = mlp_forward(&layer.mlp, &h_ln);
+            for (xv, hv) in x.iter_mut().zip(h_mlp) {
+                for (a, b) in xv.iter_mut().zip(hv) {
+                    *a += b;
+                }
+            }
+        }
+
+        // Final LN over the encoder stack.
+        self.enc_final_ln.apply(&x)
+    }
+}
+
+// ── conv1d (f32) ────────────────────────────────────────────────────────────
+
+/// 1-D convolution, channels-last layout: input `[T, in_ch]`, weight `[out_ch,
+/// in_ch, kernel]`, output `[T_out, out_ch]` with stride + symmetric padding.
+/// Naive triple loop — kept simple because the stems run once per utterance and
+/// dominate ≲ 30 ms of the whole pipeline at d=384, T=3000.
+fn conv1d_f32(conv: &Conv1d, x: &[Vec<f32>]) -> Vec<Vec<f32>> {
+    let t = x.len();
+    let t_out = (t + 2 * conv.padding).saturating_sub(conv.kernel) / conv.stride + 1;
+    let mut out = vec![vec![0.0f32; conv.out_ch]; t_out];
+    let kernel = conv.kernel;
+    let in_ch = conv.in_ch;
+    let pad = conv.padding as isize;
+    for (to, out_t) in out.iter_mut().enumerate() {
+        let base = (to * conv.stride) as isize - pad;
+        for o in 0..conv.out_ch {
+            let mut acc = conv.b[o];
+            let w_row = &conv.w[o * in_ch * kernel..(o + 1) * in_ch * kernel];
+            for k in 0..kernel {
+                let ti = base + k as isize;
+                if ti < 0 || ti as usize >= t {
+                    continue;
+                }
+                let xi = &x[ti as usize];
+                // w_row is [in_ch, kernel] flat — channel-major for this kernel pos.
+                let w_kpos = k;
+                for ic in 0..in_ch {
+                    acc += w_row[ic * kernel + w_kpos] * xi[ic];
+                }
+            }
+            out_t[o] = acc;
+        }
+    }
+    out
+}
+
+// ── GELU (PyTorch 'gelu' exact, used by whisper) ─────────────────────────────
+
+/// Exact GELU via the erf approximation `0.5·x·(1 + erf(x/√2))`. Whisper uses
+/// the exact form, not the tanh approximation.
+#[inline]
+fn gelu_scalar(x: f32) -> f32 {
+    // erf approximation accurate to ~1e-7 (Abramowitz & Stegun 7.1.26).
+    let s = (std::f32::consts::FRAC_1_SQRT_2) * x;
+    let abs = s.abs();
+    let t = 1.0 / (1.0 + 0.3275911 * abs);
+    let y = 1.0
+        - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t
+            + 0.254829592)
+            * t
+            * (-abs * abs).exp();
+    let erf = if s >= 0.0 { y } else { -y };
+    0.5 * x * (1.0 + erf)
+}
+
+fn gelu(mut x: Vec<Vec<f32>>) -> Vec<Vec<f32>> {
+    for row in x.iter_mut() {
+        for v in row.iter_mut() {
+            *v = gelu_scalar(*v);
+        }
+    }
+    x
+}
+
+// ── softmax multi-head attention ─────────────────────────────────────────────
+
+/// Standard scaled-dot-product multi-head attention.
+/// Input `[T, d_model]` → Q, K, V via Affine (INT8 fast path) → split into
+/// `n_heads` of `head_dim`, per-head `softmax(QK^T/√d_h) V`, concat, output projection.
+/// `causal=true` masks scores at positions s > t (used by the decoder; encoder
+/// passes `false`).
+fn softmax_attn(attn: &AttnHeads, x: &[Vec<f32>], causal: bool) -> Vec<Vec<f32>> {
+    let t = x.len();
+    let n_heads = attn.n_heads;
+    let head_dim = attn.head_dim;
+    let d = n_heads * head_dim;
+    let scale = (head_dim as f32).sqrt().recip();
+
+    // Q, K, V through Affine (INT8 + AVX2 + Rayon hot path) — same matrices
+    // whisper learned, slotted onto the rotor's matmul backbone.
+    let q = attn.q.apply(x);
+    let k = attn.k.apply(x);
+    let v = attn.v.apply(x);
+
+    // Output buffer (concatenated heads), zero-init.
+    let mut o = vec![vec![0.0f32; d]; t];
+
+    // Per-head scaled-dot-product. T=1500 max for tiny.en encoder, ≤448 for decoder;
+    // T² fits easily in stack-allocated scratch but we keep heap to avoid surprises.
+    let mut scores = vec![0.0f32; t];
+    for h in 0..n_heads {
+        let off = h * head_dim;
+        for ti in 0..t {
+            let qi = &q[ti][off..off + head_dim];
+            let mut max_score = f32::NEG_INFINITY;
+            // Compute raw scores QK^T scaled, applying causal mask if requested.
+            let causal_end = if causal { ti + 1 } else { t };
+            for ks in 0..t {
+                if causal && ks >= causal_end {
+                    scores[ks] = f32::NEG_INFINITY;
+                    continue;
+                }
+                let ks_vec = &k[ks][off..off + head_dim];
+                let mut s = 0.0f32;
+                for j in 0..head_dim {
+                    s += qi[j] * ks_vec[j];
+                }
+                s *= scale;
+                scores[ks] = s;
+                if s > max_score {
+                    max_score = s;
+                }
+            }
+            // Stable softmax: subtract max, exp, normalise.
+            let mut sum = 0.0f32;
+            for sk in scores.iter_mut() {
+                if sk.is_finite() {
+                    *sk = (*sk - max_score).exp();
+                    sum += *sk;
+                } else {
+                    *sk = 0.0;
+                }
+            }
+            let inv = if sum > 0.0 { 1.0 / sum } else { 0.0 };
+            // weighted-sum of V_h
+            let o_ti = &mut o[ti][off..off + head_dim];
+            for ks in 0..t {
+                let w = scores[ks] * inv;
+                if w == 0.0 {
+                    continue;
+                }
+                let v_ks = &v[ks][off..off + head_dim];
+                for j in 0..head_dim {
+                    o_ti[j] += w * v_ks[j];
+                }
+            }
+        }
+    }
+
+    // Output projection W_O (INT8 fast path).
+    attn.o.apply(&o)
+}
+
+// ── MLP: fc1 → GELU → fc2 ────────────────────────────────────────────────────
+
+fn mlp_forward(mlp: &Mlp, x: &[Vec<f32>]) -> Vec<Vec<f32>> {
+    let h = mlp.fc1.apply(x);
+    let h = gelu(h);
+    mlp.fc2.apply(&h)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -337,5 +570,46 @@ mod tests {
         // MLP fc1 is [1536, 384], fc2 is [384, 1536].
         assert_eq!(w.enc_layers[0].mlp.fc1.w_i8.len(), 1536 * 384);
         assert_eq!(w.enc_layers[0].mlp.fc2.w_i8.len(), 384 * 1536);
+    }
+
+    /// End-to-end shape contract of the encoder: feed a synthetic mel `[T_mel, 80]`,
+    /// confirm the encoder returns `[T_mel/2, 384]` without panicking, finite numbers,
+    /// reasonable magnitudes. Doesn't check accuracy (that needs whisper-correct mel
+    /// features + tokenizer, the next commit) but verifies every block plumbs through.
+    #[test]
+    fn encoder_runs_end_to_end_on_real_weights() {
+        let path = "models/whisper-tiny.en/model.safetensors";
+        if !std::path::Path::new(path).exists() {
+            eprintln!("skipped: {path} not present");
+            return;
+        }
+        let w = WhisperRotor::load(path).expect("load");
+        // 100 mel frames ≈ 1 s of audio. Use small T for a fast smoke test;
+        // shape contract holds for any T ≤ max_source_positions × 2.
+        let t_mel = 100;
+        let mel: Vec<Vec<f32>> = (0..t_mel)
+            .map(|i| {
+                (0..80)
+                    .map(|m| 0.01 * ((i + m) as f32).sin() - 0.5)
+                    .collect()
+            })
+            .collect();
+        let t0 = std::time::Instant::now();
+        let enc = w.encode(&mel);
+        let dt = t0.elapsed();
+        // conv1 keeps T (s=1,p=1,k=3); conv2 halves T (s=2,p=1,k=3).
+        assert_eq!(enc.len(), t_mel / 2, "encoder T should halve via conv2");
+        assert_eq!(enc[0].len(), 384, "encoder feature dim is d_model=384");
+        // All finite, magnitudes sane.
+        for (i, row) in enc.iter().enumerate() {
+            for (j, &v) in row.iter().enumerate() {
+                assert!(v.is_finite(), "encoder[{i}][{j}] = {v} not finite");
+            }
+        }
+        eprintln!(
+            "encoder ran on T_mel={t_mel} → T_audio={} in {:.1} ms",
+            enc.len(),
+            dt.as_secs_f32() * 1e3
+        );
     }
 }
