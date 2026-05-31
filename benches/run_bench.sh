@@ -84,10 +84,11 @@ bench_one() {
 TOOLS=(
     vocalize-rs
     whisper.cpp
-    super-stt
-    realtimestt
+    candle
+    faster-whisper
     whisperx
     insanely-fast-whisper
+    super-stt
     openwhispr
 )
 

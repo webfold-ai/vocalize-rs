@@ -1,0 +1,8 @@
+# Built/downloaded benchmark targets — reproducible from runners + install
+# notes, no need to track 100s of MB of binaries.
+tools/whisper.cpp/build/
+tools/whisper.cpp/models/
+tools/venv/
+tools/super-stt/
+tools/openwhispr/
+# Results CSV stays tracked (history of head-to-heads).

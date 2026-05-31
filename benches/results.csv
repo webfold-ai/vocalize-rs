@@ -1,3 +1,7 @@
 tool,wall_s,rtf,peak_rss_mb,cpu_pct,wer_pct,transcript
-vocalize-rs,1.56,0.142,245.8,436,0.00,""" And so my fellow Americans ask not what your country can do for you, ask what you can do for your country."""
-whisper.cpp,0.57,0.052,175.4,328,0.00,"And so my fellow Americans ask not what your country can do for you, ask what you can do for your country."
+vocalize-rs,1.48,0.135,246.1,474,0.00,""" And so my fellow Americans ask not what your country can do for you, ask what you can do for your country."""
+whisper.cpp,0.73,0.066,175.3,309,0.00,"And so my fellow Americans ask not what your country can do for you, ask what you can do for your country."
+candle,1.76,0.160,323.9,512,0.00,"and so my fellow Americans ask not what your country can do for you ask what you can do for your country"
+faster-whisper,3.16,0.287,767.7,249,0.00,"And so my fellow Americans ask not what your country can do for you ask what you can do for your country."
+whisperx,8.19,0.745,1241.5,185,0.00,"And so my fellow Americans ask not what your country can do for you, ask what you can do for your country."
+insanely-fast-whisper,7.58,0.689,1201.7,302,0.00,"And so my fellow Americans ask not what your country can do for you, ask what you can do for your country."
