@@ -1565,10 +1565,11 @@ fn add_scaled_residual(a: &[Vec<f32>], b: &[Vec<f32>], scale: f32) -> Vec<Vec<f3
 fn ffn_forward(b: &FfnBlock, x: &[Vec<f32>]) -> Vec<Vec<f32>> {
     let h = b.norm.apply(x);
     let mut h = b.fc1.apply(&h);
+    // AVX2+FMA vectorised SiLU — 9.6M scalar exp() calls in the 110m's 17×2
+    // FFN blocks were the biggest non-matmul cost. Drop-in replacement for
+    // the scalar loop; numerics match to f32 ULP.
     for row in h.iter_mut() {
-        for v in row.iter_mut() {
-            *v = silu_scalar(*v);
-        }
+        crate::whisper_rotor::silu_row_pub(row);
     }
     b.fc2.apply(&h)
 }
@@ -1594,11 +1595,8 @@ fn conv_module_forward_cached(
     let h = c.pointwise1.apply(&h); // [t, 2d]
     let mut g = vec![vec![0.0f32; d]; t];
     for ti in 0..t {
-        for di in 0..d {
-            let a = h[ti][di];
-            let bv = h[ti][d + di];
-            g[ti][di] = a * (1.0 / (1.0 + (-bv).exp()));
-        }
+        let (a, b) = h[ti].split_at(d);
+        crate::whisper_rotor::glu_sigmoid_row_pub(a, b, &mut g[ti], d);
     }
     // Depthwise conv with explicit left history (conv_cache) and zero-pad on
     // the right edge of the chunk (the right pad still matches batch because
@@ -1633,15 +1631,21 @@ fn conv_module_forward_cached(
             conv_out[to][di] = acc;
         }
     }
+    // BN + SiLU — same affine-precompute + vectorised SiLU as
+    // `conv_module_forward`.
     let bn_eps = 1e-5f32;
-    for ti in 0..t {
+    let mut bn_scale = vec![0.0f32; d];
+    let mut bn_bias = vec![0.0f32; d];
+    for di in 0..d {
+        let s = c.bn_w[di] / (c.bn_running_var[di] + bn_eps).sqrt();
+        bn_scale[di] = s;
+        bn_bias[di] = c.bn_b[di] - c.bn_running_mean[di] * s;
+    }
+    for row in conv_out.iter_mut() {
         for di in 0..d {
-            let mean = c.bn_running_mean[di];
-            let var = c.bn_running_var[di];
-            let normed = (conv_out[ti][di] - mean) / (var + bn_eps).sqrt();
-            let scaled = normed * c.bn_w[di] + c.bn_b[di];
-            conv_out[ti][di] = silu_scalar(scaled);
+            row[di] = row[di] * bn_scale[di] + bn_bias[di];
         }
+        crate::whisper_rotor::silu_row_pub(row);
     }
     let out = c.pointwise2.apply(&conv_out);
     // Update cache: keep the last `kernel - 1` post-GLU frames. If the chunk
@@ -1666,12 +1670,8 @@ fn conv_module_forward(c: &ConvBlock, x: &[Vec<f32>], kernel: usize) -> Vec<Vec<
     let h = c.pointwise1.apply(&h); // [t, 2d]
     let mut g = vec![vec![0.0f32; d]; t];
     for ti in 0..t {
-        for di in 0..d {
-            let a = h[ti][di];
-            let bv = h[ti][d + di];
-            g[ti][di] = a / (1.0 + (-bv).exp()) * 1.0; // a * sigmoid(b)
-            g[ti][di] = a * (1.0 / (1.0 + (-bv).exp()));
-        }
+        let (a, b) = h[ti].split_at(d);
+        crate::whisper_rotor::glu_sigmoid_row_pub(a, b, &mut g[ti], d);
     }
     // depthwise conv 1D over time with kernel=9 pad=4 stride=1
     // Layout: g[t][d] → conv each channel independently along t.
@@ -1690,16 +1690,22 @@ fn conv_module_forward(c: &ConvBlock, x: &[Vec<f32>], kernel: usize) -> Vec<Vec<
             conv_out[to][di] = acc;
         }
     }
-    // BatchNorm (inference) + SiLU per element.  BN: (x - mean) / sqrt(var + eps) * γ + β
+    // BatchNorm (inference) + SiLU. BN: (x - mean) / sqrt(var + eps) * γ + β.
+    // Precompute the per-channel affine: y = x * scale[di] + bias[di], then
+    // vectorised SiLU row-by-row.
     let bn_eps = 1e-5f32;
-    for ti in 0..t {
+    let mut bn_scale = vec![0.0f32; d];
+    let mut bn_bias = vec![0.0f32; d];
+    for di in 0..d {
+        let s = c.bn_w[di] / (c.bn_running_var[di] + bn_eps).sqrt();
+        bn_scale[di] = s;
+        bn_bias[di] = c.bn_b[di] - c.bn_running_mean[di] * s;
+    }
+    for row in conv_out.iter_mut() {
         for di in 0..d {
-            let mean = c.bn_running_mean[di];
-            let var = c.bn_running_var[di];
-            let normed = (conv_out[ti][di] - mean) / (var + bn_eps).sqrt();
-            let scaled = normed * c.bn_w[di] + c.bn_b[di];
-            conv_out[ti][di] = silu_scalar(scaled);
+            row[di] = row[di] * bn_scale[di] + bn_bias[di];
         }
+        crate::whisper_rotor::silu_row_pub(row);
     }
     // pointwise2: d → d
     c.pointwise2.apply(&conv_out)
@@ -1716,84 +1722,88 @@ fn relpos_mha(
     n_heads: usize,
     head_dim: usize,
 ) -> Vec<Vec<f32>> {
+    use rayon::prelude::*;
     let t = x.len();
     let d = n_heads * head_dim;
     let scale = (head_dim as f32).sqrt().recip();
 
     let xn = attn.norm.apply(x);
-    let q_all = attn.q.apply(&xn);
-    let k_all = attn.k.apply(&xn);
-    let v_all = attn.v.apply(&xn);
-    // pos_proj: pos_emb [2L-1, d] → [2L-1, d]
-    let p_all = attn.pos_proj.apply(pos_emb);
+    // Q/K/V/pos_proj are independent matmuls over the same input.  Run them
+    // in parallel — each one is already Rayon-parallel over frames inside
+    // `LinAffine::apply`, so this is nested parallelism, but the work per
+    // matmul (T × d_model × d_model ≈ 36 M ops at 110m shape) is large
+    // enough that Rayon's work-stealing balances the load cleanly.
+    let ((q_all, k_all), (v_all, p_all)) = rayon::join(
+        || rayon::join(|| attn.q.apply(&xn), || attn.k.apply(&xn)),
+        || rayon::join(|| attn.v.apply(&xn), || attn.pos_proj.apply(pos_emb)),
+    );
     let pos_len = p_all.len();
 
+    // Per-head contributions of shape [t, head_dim], stitched at the end.
+    // Heads are embarrassingly parallel — Rayon over heads gives near-linear
+    // scaling on multi-core.
+    let head_outputs: Vec<Vec<Vec<f32>>> = (0..n_heads)
+        .into_par_iter()
+        .map(|h| {
+            let off = h * head_dim;
+            let u = &attn.pos_bias_u[h * head_dim..(h + 1) * head_dim];
+            let v_bias = &attn.pos_bias_v[h * head_dim..(h + 1) * head_dim];
+            let mut q_u = vec![0.0f32; head_dim];
+            let mut q_v = vec![0.0f32; head_dim];
+            let mut scores = vec![0.0f32; t];
+            let mut pos_scores = vec![0.0f32; pos_len];
+            let mut head_out = vec![vec![0.0f32; head_dim]; t];
+            for ti in 0..t {
+                let qi = &q_all[ti][off..off + head_dim];
+                for j in 0..head_dim {
+                    q_u[j] = qi[j] + u[j];
+                    q_v[j] = qi[j] + v_bias[j];
+                }
+                // AC: scaled (q+u) · k_s — `dot_f32_pub` is AVX2+FMA.
+                for ks in 0..t {
+                    let kv = &k_all[ks][off..off + head_dim];
+                    scores[ks] =
+                        crate::whisper_rotor::dot_f32_pub(&q_u, kv, head_dim) * scale;
+                }
+                // BD: scaled (q+v) · p_r.
+                for r in 0..pos_len {
+                    let pr = &p_all[r][off..off + head_dim];
+                    pos_scores[r] =
+                        crate::whisper_rotor::dot_f32_pub(&q_v, pr, head_dim) * scale;
+                }
+                // Add BD to AC with the rel-shift index; track max for stable softmax.
+                let offset = (t as isize - 1) - ti as isize;
+                let mut max_s = f32::NEG_INFINITY;
+                for ks in 0..t {
+                    let r = ((ks as isize + offset) as usize).min(pos_len - 1);
+                    scores[ks] += pos_scores[r];
+                    if scores[ks] > max_s {
+                        max_s = scores[ks];
+                    }
+                }
+                // Vectorised stable softmax: in-place exp(s - max), returns sum.
+                let sum = crate::whisper_rotor::softmax_smes_pub(&mut scores, max_s);
+                let inv = if sum > 0.0 { 1.0 / sum } else { 0.0 };
+                // WV: head_out[ti] = Σ_ks (scores[ks] * inv) * v_all[ks][head_slice].
+                let o_ti = &mut head_out[ti];
+                for ks in 0..t {
+                    let w = scores[ks] * inv;
+                    let vv = &v_all[ks][off..off + head_dim];
+                    crate::whisper_rotor::axpy_f32_pub(w, vv, o_ti, head_dim);
+                }
+            }
+            head_out
+        })
+        .collect();
+
+    // Stitch per-head outputs into [t, d_model].
     let mut out = vec![vec![0.0f32; d]; t];
-    let mut scores = vec![0.0f32; t];
-    let mut pos_scores = vec![0.0f32; pos_len];
-    let mut q_u = vec![0.0f32; head_dim];
-    let mut q_v = vec![0.0f32; head_dim];
-    for h in 0..n_heads {
+    for (h, head_out) in head_outputs.into_iter().enumerate() {
         let off = h * head_dim;
-        let u = &attn.pos_bias_u[h * head_dim..(h + 1) * head_dim];
-        let v_bias = &attn.pos_bias_v[h * head_dim..(h + 1) * head_dim];
         for ti in 0..t {
-            let qi = &q_all[ti][off..off + head_dim];
-            // q + u, q + v
-            for j in 0..head_dim {
-                q_u[j] = qi[j] + u[j];
-                q_v[j] = qi[j] + v_bias[j];
-            }
-            // AC: (q + u) · k_s for all s
-            let mut max_s = f32::NEG_INFINITY;
-            for ks in 0..t {
-                let kv = &k_all[ks][off..off + head_dim];
-                let mut s = 0.0f32;
-                for j in 0..head_dim {
-                    s += q_u[j] * kv[j];
-                }
-                scores[ks] = s * scale;
-            }
-            // BD: (q + v) · p_r for all r
-            for r in 0..pos_len {
-                let pr = &p_all[r][off..off + head_dim];
-                let mut s = 0.0f32;
-                for j in 0..head_dim {
-                    s += q_v[j] * pr[j];
-                }
-                pos_scores[r] = s * scale;
-            }
-            // Add BD to AC with relative shift:
-            //   pos_emb is laid out for relative offsets [-(T-1), …, +(T-1)],
-            //   length pos_len = 2T-1. For query position ti, the relative
-            //   offset to key position ks is (ks - ti), index = ks - ti + (T - 1).
-            let offset = (t as isize - 1) - ti as isize;
-            for ks in 0..t {
-                let r = (ks as isize + offset) as usize;
-                let r = r.min(pos_len - 1);
-                scores[ks] += pos_scores[r];
-                if scores[ks] > max_s {
-                    max_s = scores[ks];
-                }
-            }
-            // Stable softmax
-            let mut sum = 0.0f32;
-            for sk in scores.iter_mut() {
-                *sk = (*sk - max_s).exp();
-                sum += *sk;
-            }
-            let inv = if sum > 0.0 { 1.0 / sum } else { 0.0 };
-            let o_ti = &mut out[ti][off..off + head_dim];
-            for ks in 0..t {
-                let w = scores[ks] * inv;
-                let vv = &v_all[ks][off..off + head_dim];
-                for j in 0..head_dim {
-                    o_ti[j] += w * vv[j];
-                }
-            }
+            out[ti][off..off + head_dim].copy_from_slice(&head_out[ti]);
         }
     }
-    // Output projection.
     attn.o.apply(&out)
 }
 

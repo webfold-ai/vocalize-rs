@@ -560,6 +560,102 @@ unsafe fn gelu_row_avx2(row: *mut f32, n: usize) {
     }
 }
 
+// ── Element-wise GLU: `out[i] := a[i] * sigmoid(b[i])` ──────────────────────
+//
+// Used by parakeet's Conformer conv module after pointwise1 (which doubles the
+// channel count for the GLU split). Vectorised over 8 AVX2 lanes via
+// `exp_ps_avx2`; scalar tail.
+
+/// Element-wise `out[i] := a[i] * sigmoid(b[i])` for `n` lanes. `a`, `b`, and
+/// `out` must each have length ≥ n. AVX2+FMA fast path; scalar fallback.
+#[inline]
+pub fn glu_sigmoid_row_pub(a: &[f32], b: &[f32], out: &mut [f32], n: usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            unsafe { glu_sigmoid_row_avx2(a.as_ptr(), b.as_ptr(), out.as_mut_ptr(), n) };
+            return;
+        }
+    }
+    for i in 0..n {
+        out[i] = a[i] / (1.0 + (-b[i]).exp());
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn glu_sigmoid_row_avx2(a: *const f32, b: *const f32, out: *mut f32, n: usize) {
+    use std::arch::x86_64::*;
+    let one = _mm256_set1_ps(1.0_f32);
+    let zero = _mm256_setzero_ps();
+    let n8 = n & !7;
+    let mut i = 0usize;
+    while i < n8 {
+        let av = _mm256_loadu_ps(a.add(i));
+        let bv = _mm256_loadu_ps(b.add(i));
+        let neg_b = _mm256_sub_ps(zero, bv);
+        let e = exp_ps_avx2(neg_b);
+        let denom = _mm256_add_ps(one, e);
+        // a / (1 + exp(-b)) = a * sigmoid(b)
+        let r = _mm256_div_ps(av, denom);
+        _mm256_storeu_ps(out.add(i), r);
+        i += 8;
+    }
+    while i < n {
+        let bv = *b.add(i);
+        let av = *a.add(i);
+        *out.add(i) = av / (1.0 + (-bv).exp());
+        i += 1;
+    }
+}
+
+// ── SiLU (swish) activation — used by parakeet's FFN/conv blocks ────────────
+//
+// silu(x) = x · sigmoid(x) = x / (1 + exp(-x))
+// Vectorised over 8 AVX2 lanes via `exp_ps_avx2`. Scalar tail.
+
+/// In-place vectorised SiLU: `row[i] := row[i] / (1 + exp(-row[i]))`.
+/// AVX2+FMA fast path; scalar fallback. Public for parakeet's FFN/conv reuse.
+#[inline]
+pub fn silu_row_pub(row: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            // SAFETY: feature-detected.
+            unsafe { silu_row_avx2(row.as_mut_ptr(), row.len()) };
+            return;
+        }
+    }
+    for v in row.iter_mut() {
+        *v = *v / (1.0 + (-*v).exp());
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn silu_row_avx2(row: *mut f32, n: usize) {
+    use std::arch::x86_64::*;
+    let one = _mm256_set1_ps(1.0_f32);
+    let zero = _mm256_setzero_ps();
+    let n8 = n & !7;
+    let mut i = 0usize;
+    while i < n8 {
+        let x = _mm256_loadu_ps(row.add(i));
+        let neg_x = _mm256_sub_ps(zero, x);
+        let e = exp_ps_avx2(neg_x);
+        let denom = _mm256_add_ps(one, e);
+        let silu = _mm256_div_ps(x, denom);
+        _mm256_storeu_ps(row.add(i), silu);
+        i += 8;
+    }
+    // Scalar tail
+    while i < n {
+        let v = *row.add(i);
+        *row.add(i) = v / (1.0 + (-v).exp());
+        i += 1;
+    }
+}
+
 // ── f32 SIMD helpers for attention hot loops ────────────────────────────────
 //
 // Encoder softmax-attention spends its T² inner loop in two operations: a
@@ -573,6 +669,23 @@ unsafe fn gelu_row_avx2(row: *mut f32, n: usize) {
 #[inline]
 pub fn dot_f32_pub(a: &[f32], b: &[f32], n: usize) -> f32 {
     dot_f32(a, b, n)
+}
+
+/// Public re-export of the in-module softmax SIMD primitive — in-place stable
+/// softmax: `s[i] := exp(s[i] - max_score)` and returns Σ s[i]. AVX2+FMA fast
+/// path via `softmax_smes_avx2`; scalar fallback. Parakeet's relpos_mha is
+/// the second consumer.
+#[inline]
+pub fn softmax_smes_pub(scores: &mut [f32], max_score: f32) -> f32 {
+    softmax_subtract_max_exp_sum(scores, max_score)
+}
+
+/// Public re-export of the in-module axpy SIMD primitive — `out[i] += w * v[i]`
+/// for `n` f32 elements. AVX2+FMA fast path; scalar fallback. Parakeet's
+/// relpos_mha is the second consumer.
+#[inline]
+pub fn axpy_f32_pub(w: f32, v: &[f32], out: &mut [f32], n: usize) {
+    axpy_f32(w, v, out, n);
 }
 
 /// `Σ_i a[i] · b[i]` for `n` f32 elements.  AVX2+FMA fast path, scalar fallback.
