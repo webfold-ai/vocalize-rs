@@ -31,9 +31,10 @@ fn main() -> anyhow::Result<()> {
     // encoder cost of whisper-tiny.en at the 110m size.
     //
     // `--parakeet-variant {110m | 600m-en | 600m-v3}` picks the architecture:
-    //   110m     = parakeet-tdt_ctc-110m   (English, 80 mel, default)
-    //   600m-en  = parakeet-rnnt-0.6b      (English, 80 mel, 24-layer, RNNT)
-    //   600m-v3  = parakeet-tdt-0.6b-v3    (multilingual, 128 mel, 24-layer, TDT)
+    //   110m       = parakeet-tdt_ctc-110m   (English, 80 mel, default)
+    //   600m-en    = parakeet-rnnt-0.6b      (English, 80 mel, 24-layer, RNNT)
+    //   600m-v2-en = parakeet-tdt-0.6b-v2    (English, 80 mel, 24-layer, TDT)
+    //   600m-v3    = parakeet-tdt-0.6b-v3    (multilingual, 128 mel, 24-layer, TDT)
     // --parakeet-streaming uses the frame-incremental ParakeetStreamingEngine
     // (cache-aware encoder + streaming TDT). Quality is somewhat degraded on
     // the 110m / 600m offline-trained weights vs --parakeet (batch) but
@@ -56,6 +57,7 @@ fn main() -> anyhow::Result<()> {
     let parakeet_dir = arg_val("--parakeet-dir").unwrap_or_else(|| {
         match parakeet_variant.as_str() {
             "600m-en" => "models/parakeet-rnnt-0.6b".to_string(),
+            "600m-v2-en" => "models/parakeet-tdt-0.6b-v2".to_string(),
             "600m-v3" => "models/parakeet-tdt-0.6b-v3".to_string(),
             _ => "models/parakeet-tdt-ctc-110m".to_string(),
         }
@@ -124,6 +126,7 @@ fn main() -> anyhow::Result<()> {
         use vocalize::parakeet::ParakeetConfig;
         let (cfg, label) = match ctx.parakeet_variant.as_str() {
             "600m-en" => (ParakeetConfig::RNNT_600M, "parakeet-rnnt-0.6b"),
+            "600m-v2-en" => (ParakeetConfig::TDT_600M_V2_EN, "parakeet-tdt-0.6b-v2"),
             "600m-v3" => (ParakeetConfig::TDT_600M_V3, "parakeet-tdt-0.6b-v3"),
             "110m" | _ => (ParakeetConfig::TDT_CTC_110M, "parakeet-tdt-ctc-110m"),
         };

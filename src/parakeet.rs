@@ -99,6 +99,32 @@ impl ParakeetConfig {
         joint_prefix: "tdt_joint_",
     };
 
+    /// `nvidia/parakeet-tdt-0.6b-v2` — English TDT, **128-mel**, 600 M params.
+    /// (The "v2" label is a NeMo training revision — v1 was 80-mel, v2 is
+    /// the 128-mel English release, v3 is multilingual.)  Stacked LSTM
+    /// (2 cells); TDT joint with separate label_proj + duration_proj heads
+    /// under the `joint_` prefix.
+    pub const TDT_600M_V2_EN: Self = Self {
+        n_mels: 128,
+        d_model: 1024,
+        n_heads: 8,
+        head_dim: 128,
+        ffn_dim: 4096,
+        n_layers: 24,
+        subsample_factor: 8,
+        subsampling_channels: 256,
+        conv_kernel: 9,
+        vocab_size: 1025,
+        blank_id: 1024,
+        tdt_joint_dim: 640,
+        tdt_pred_hidden: 640,
+        tdt_n_durations: 5,
+        num_lstm_layers: 2,
+        has_tdt: true,
+        has_ctc: false,
+        joint_prefix: "joint_",
+    };
+
     /// `nvidia/parakeet-tdt-0.6b-v3` — multilingual, 128-mel, 600 M params.
     /// Architecture pulled from parakeet.cpp's `make_tdt_600m_config()`.
     /// Stacked LSTM (2 cells) for the prediction network; bigger vocab.
@@ -693,38 +719,84 @@ fn load_conformer_layer(
 }
 
 // ════════════════════════════════════════════════════════════════════════════
-// SentencePiece detokenizer
+// SentencePiece / WordPiece detokenizer
 // ════════════════════════════════════════════════════════════════════════════
 
 const SP_SPACE: char = '▁'; // U+2581
 
+/// Which detokenization convention the vocab.txt uses.
+///
+/// - **SentencePiece** (110m): standalone tokens are prefixed with `▁` to
+///   indicate "starts a new word"; suffix tokens have no marker.
+/// - **WordPiece** (BERT-style; 0.6b): standalone tokens have no marker;
+///   suffix tokens (continuations) are prefixed with `##`.
+///
+/// Auto-detected at load time by scanning the first ~20 tokens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VocabKind {
+    SentencePiece,
+    WordPiece,
+}
+
 pub struct ParakeetVocab {
     pieces: Vec<String>,
+    kind: VocabKind,
 }
 
 impl ParakeetVocab {
-    /// Load `vocab.txt` (one SentencePiece token per line, ID = line index).
+    /// Load `vocab.txt` (one token per line, ID = line index).
+    /// Auto-detects SentencePiece vs WordPiece from the token contents.
     pub fn load(path: &str) -> Result<Self> {
         let text = std::fs::read_to_string(path).with_context(|| format!("read {path}"))?;
         let pieces: Vec<String> = text.lines().map(|s| s.to_string()).collect();
         if pieces.is_empty() {
             bail!("{path}: empty vocab");
         }
-        Ok(Self { pieces })
+        // Look at the first 256 tokens — SentencePiece has `▁`-prefixed
+        // tokens early (it's the space marker); WordPiece has `##`-prefixed
+        // continuation tokens early.
+        let sample = pieces.iter().take(256);
+        let mut sp_hits = 0;
+        let mut wp_hits = 0;
+        for p in sample {
+            if p.starts_with(SP_SPACE) {
+                sp_hits += 1;
+            }
+            if p.starts_with("##") {
+                wp_hits += 1;
+            }
+        }
+        let kind = if sp_hits > wp_hits {
+            VocabKind::SentencePiece
+        } else {
+            VocabKind::WordPiece
+        };
+        Ok(Self { pieces, kind })
     }
 
     pub fn n_tokens(&self) -> usize {
         self.pieces.len()
     }
 
-    /// Detokenise SentencePiece token IDs → UTF-8 string. Replaces the ▁
-    /// space-marker prefix with a space; everything else concatenated.
-    /// IDs out of range or unknown tokens (`<unk>`) are silently skipped.
+    pub fn kind(&self) -> VocabKind {
+        self.kind
+    }
+
+    /// Detokenise token IDs → UTF-8 string, dispatching on the vocab kind.
+    /// IDs out of range or special tokens (`<unk>`, `<pad>`, `<s>`, `</s>`,
+    /// `[CLS]`, `[SEP]`, `[MASK]`, `[PAD]`, `[UNK]`) are silently skipped.
     pub fn decode(&self, tokens: &[u32]) -> String {
+        match self.kind {
+            VocabKind::SentencePiece => self.decode_sentencepiece(tokens),
+            VocabKind::WordPiece => self.decode_wordpiece(tokens),
+        }
+    }
+
+    fn decode_sentencepiece(&self, tokens: &[u32]) -> String {
         let mut out = String::new();
         for &tok in tokens {
             let Some(piece) = self.pieces.get(tok as usize) else { continue };
-            if piece == "<unk>" || piece == "<pad>" || piece == "<s>" || piece == "</s>" {
+            if is_special_token(piece) {
                 continue;
             }
             if let Some(rest) = piece.strip_prefix(SP_SPACE) {
@@ -738,6 +810,37 @@ impl ParakeetVocab {
         }
         out
     }
+
+    fn decode_wordpiece(&self, tokens: &[u32]) -> String {
+        let mut out = String::new();
+        for &tok in tokens {
+            let Some(piece) = self.pieces.get(tok as usize) else { continue };
+            if is_special_token(piece) {
+                continue;
+            }
+            if let Some(rest) = piece.strip_prefix("##") {
+                // Continuation — no space, drop the `##` marker.
+                out.push_str(rest);
+            } else {
+                // Word-initial — emit a space first (unless string is empty).
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(piece);
+            }
+        }
+        out
+    }
+}
+
+/// Heuristic — drops common NeMo / BERT special markers regardless of
+/// vocab format.
+fn is_special_token(piece: &str) -> bool {
+    matches!(
+        piece,
+        "<unk>" | "<pad>" | "<s>" | "</s>"
+        | "[CLS]" | "[SEP]" | "[MASK]" | "[PAD]" | "[UNK]"
+    )
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -1123,13 +1226,15 @@ pub fn tdt_greedy_decode(model: &Parakeet, enc: &[Vec<f32>]) -> Vec<u32> {
                 joint[k] = if v > 0.0 { v } else { 0.0 };
             }
             model.tdt_joint.label_proj.frame(&joint, &mut label_logits);
-            // Duration head only exists in TDT configs; pure RNNT skips it
-            // and emits exactly one symbol per advanced frame.
+            // Duration head only exists in TDT configs; pure RNNT stays on
+            // the current frame after a non-blank emit (the inner symbol
+            // loop keeps firing until blank), then `skip.max(1)` in the
+            // blank handler advances 1 frame on blank.
             let skip = if let Some(dp) = &model.tdt_joint.duration_proj {
                 dp.frame(&joint, &mut dur_logits);
                 argmax(&dur_logits)
             } else {
-                1
+                0
             };
 
             let token_id = argmax(&label_logits) as u32;
@@ -1248,7 +1353,8 @@ pub fn tdt_step_streaming(
                 dp.frame(&state.joint, &mut state.dur_logits);
                 argmax(&state.dur_logits)
             } else {
-                1
+                // RNNT: stay on the current frame after a non-blank emit.
+                0
             };
 
             let token_id = argmax(&state.label_logits) as u32;
