@@ -386,10 +386,25 @@ impl ParakeetEngine {
     /// Load from a directory containing `model.safetensors` and `vocab.txt`.
     /// Defaults assume `models/parakeet-tdt-ctc-110m/`. AVX-VNNI re-encoding
     /// happens inside the loader for every INT8 affine; no second `use_vnni`
-    /// pass needed. Default decoder is TDT.
+    /// pass needed. Default decoder is TDT, default config is `TDT_CTC_110M`.
     pub fn load_from_dir(model_dir: &str) -> anyhow::Result<Self> {
-        let model =
-            crate::parakeet::Parakeet::load(&format!("{model_dir}/model.safetensors"))?;
+        Self::load_from_dir_with_config(
+            model_dir,
+            crate::parakeet::ParakeetConfig::TDT_CTC_110M,
+        )
+    }
+
+    /// Load with an explicit parakeet config (110m vs 0.6b vs custom).
+    /// All loaders validate every tensor shape against the config; a mismatch
+    /// surfaces as a typed error rather than a silent wrong-model load.
+    pub fn load_from_dir_with_config(
+        model_dir: &str,
+        cfg: crate::parakeet::ParakeetConfig,
+    ) -> anyhow::Result<Self> {
+        let model = crate::parakeet::Parakeet::load_with_config(
+            &format!("{model_dir}/model.safetensors"),
+            cfg,
+        )?;
         let vocab = crate::parakeet::ParakeetVocab::load(&format!("{model_dir}/vocab.txt"))?;
         Ok(Self {
             model,
@@ -438,7 +453,12 @@ impl SttEngine for ParakeetEngine {
                 (self.vocab.decode(&tokens), "tdt")
             }
             ParakeetDecoder::Ctc => {
-                let logits = self.model.ctc.proj.apply(&enc);
+                let ctc = self
+                    .model
+                    .ctc
+                    .as_ref()
+                    .expect("ParakeetDecoder::Ctc selected on a config without a CTC head");
+                let logits = ctc.proj.apply(&enc);
                 let tokens = crate::parakeet::ctc_greedy_decode(&logits, self.model.cfg.blank_id);
                 (self.vocab.decode(&tokens), "ctc")
             }

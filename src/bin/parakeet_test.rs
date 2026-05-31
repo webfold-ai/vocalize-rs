@@ -35,7 +35,8 @@ fn main() -> anyhow::Result<()> {
 
     // ── CTC greedy decode ──
     let t = Instant::now();
-    let logits = model.ctc.proj.apply(&enc);
+    let ctc = model.ctc.as_ref().expect("TDT_CTC_110M has a CTC head");
+    let logits = ctc.proj.apply(&enc);
     let tokens = vocalize::parakeet::ctc_greedy_decode(&logits, model.cfg.blank_id);
     let text = vocab.decode(&tokens);
     println!("CTC decode: {} tokens in {:.0} ms.", tokens.len(), t.elapsed().as_secs_f32() * 1e3);

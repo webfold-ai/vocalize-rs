@@ -53,24 +53,28 @@ use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug)]
 pub struct ParakeetConfig {
-    pub n_mels: usize,           // 80
-    pub d_model: usize,          // 512
-    pub n_heads: usize,          // 8
-    pub head_dim: usize,         // 64
-    pub ffn_dim: usize,          // 2048
-    pub n_layers: usize,         // 17
-    pub subsample_factor: usize, // 8 (3 × stride-2 in both dims)
-    pub conv_kernel: usize,      // 9 (depthwise)
-    pub vocab_size: usize,       // 1025 (1024 SP tokens + blank)
-    pub blank_id: u32,           // 1024 — last index, CTC convention
-    pub tdt_joint_dim: usize,    // 640
-    pub tdt_pred_hidden: usize,  // 640 (LSTM hidden size)
-    pub tdt_n_durations: usize,  // 5  (0/1/2/3/4 frames)
+    pub n_mels: usize,              // 80 (110m), 128 (0.6b-v3 multilingual)
+    pub d_model: usize,             // 512 (110m), 1024 (0.6b)
+    pub n_heads: usize,             // 8 across all sizes
+    pub head_dim: usize,            // d_model / n_heads
+    pub ffn_dim: usize,             // 2048 (110m), 4096 (0.6b)
+    pub n_layers: usize,            // 17 (110m), 24 (0.6b)
+    pub subsample_factor: usize,    // 8 (3 × stride-2 in both dims), all sizes
+    pub subsampling_channels: usize,// 256 across all sizes
+    pub conv_kernel: usize,         // 9 (depthwise), all sizes
+    pub vocab_size: usize,          // 1025 (110m / RNNT-0.6b-en), 8193 (TDT-0.6b-v3 multilingual)
+    pub blank_id: u32,              // vocab_size - 1, CTC convention
+    pub tdt_joint_dim: usize,       // 640 across all sizes
+    pub tdt_pred_hidden: usize,     // 640 (LSTM hidden size), all sizes
+    pub tdt_n_durations: usize,     // 5  (0/1/2/3/4 frames) for TDT; 0 for pure RNNT
+    pub num_lstm_layers: usize,     // 1 (110m), 2 (0.6b)
+    pub has_tdt: bool,              // false for pure RNNT (no duration head)
+    pub has_ctc: bool,              // true for the hybrid 110m TDT-CTC; false for pure TDT/RNNT
 }
 
 impl ParakeetConfig {
-    /// Verified empirically from `parakeet_inspect` on
-    /// `nvidia/parakeet-tdt_ctc-110m`.
+    /// `nvidia/parakeet-tdt_ctc-110m` — English, 80-mel, 110 M params.
+    /// Verified empirically from `bin/parakeet_inspect`.
     pub const TDT_CTC_110M: Self = Self {
         n_mels: 80,
         d_model: 512,
@@ -79,13 +83,69 @@ impl ParakeetConfig {
         ffn_dim: 2048,
         n_layers: 17,
         subsample_factor: 8,
+        subsampling_channels: 256,
         conv_kernel: 9,
         vocab_size: 1025,
         blank_id: 1024,
         tdt_joint_dim: 640,
         tdt_pred_hidden: 640,
         tdt_n_durations: 5,
+        num_lstm_layers: 1,
+        has_tdt: true,
+        has_ctc: true,
     };
+
+    /// `nvidia/parakeet-tdt-0.6b-v3` — multilingual, 128-mel, 600 M params.
+    /// Architecture pulled from parakeet.cpp's `make_tdt_600m_config()`.
+    /// Stacked LSTM (2 cells) for the prediction network; bigger vocab.
+    pub const TDT_600M_V3: Self = Self {
+        n_mels: 128,
+        d_model: 1024,
+        n_heads: 8,
+        head_dim: 128,
+        ffn_dim: 4096,
+        n_layers: 24,
+        subsample_factor: 8,
+        subsampling_channels: 256,
+        conv_kernel: 9,
+        vocab_size: 8193,
+        blank_id: 8192,
+        tdt_joint_dim: 640,
+        tdt_pred_hidden: 640,
+        tdt_n_durations: 5,
+        num_lstm_layers: 2,
+        has_tdt: true,
+        has_ctc: false,
+    };
+
+    /// `nvidia/parakeet-rnnt-0.6b` — English RNNT, 80-mel, 600 M params.
+    /// Same encoder as `TDT_600M_V3` minus the duration head + English vocab.
+    pub const RNNT_600M: Self = Self {
+        n_mels: 80,
+        d_model: 1024,
+        n_heads: 8,
+        head_dim: 128,
+        ffn_dim: 4096,
+        n_layers: 24,
+        subsample_factor: 8,
+        subsampling_channels: 256,
+        conv_kernel: 9,
+        vocab_size: 1025,
+        blank_id: 1024,
+        tdt_joint_dim: 640,
+        tdt_pred_hidden: 640,
+        tdt_n_durations: 0,   // pure RNNT — no duration head
+        num_lstm_layers: 2,
+        has_tdt: false,
+        has_ctc: false,
+    };
+
+    /// Subsampling stem projection's input dimension:
+    /// `subsampling_channels × (n_mels / subsample_factor)`.
+    /// 110m: 256 × (80 / 8) = 2560.  600m: 256 × (128 / 8) = 4096.
+    pub const fn subsampling_proj_in(&self) -> usize {
+        self.subsampling_channels * (self.n_mels / self.subsample_factor)
+    }
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -149,21 +209,29 @@ pub struct ConformerLayer {
     pub final_norm: Normalize,
 }
 
-/// TDT prediction network — single-cell LSTM over emitted token embeddings.
-pub struct TdtPrediction {
-    pub embed: Vec<f32>,               // [vocab_size, tdt_pred_hidden]  (1025 × 640)
-    pub input_proj_w: Vec<f32>,        // [4·hidden, hidden]   (LSTM gates: i, f, g, o)
+/// One LSTM cell's projection matrices. Stacked into a `Vec<LstmCell>` for
+/// multi-layer prediction networks (110m: 1 cell, 0.6b: 2 cells).
+pub struct LstmCell {
+    pub input_proj_w: Vec<f32>,        // [4·hidden, hidden]   (gates: i, f, g, o)
     pub input_proj_b: Vec<f32>,        // [4·hidden]
     pub hidden_proj_w: Vec<f32>,       // [4·hidden, hidden]
     pub hidden_proj_b: Option<Vec<f32>>, // optional; some NeMo configs fold this into input bias
 }
 
+/// TDT/RNNT prediction network — N-cell LSTM over emitted token embeddings.
+/// `cells.len() == cfg.num_lstm_layers`.
+pub struct TdtPrediction {
+    pub embed: Vec<f32>,               // [vocab_size, tdt_pred_hidden]
+    pub cells: Vec<LstmCell>,
+}
+
 /// TDT joint network — combines encoder and prediction → (token, duration) logits.
+/// `duration_proj` is `None` for pure-RNNT configs (no duration head).
 pub struct TdtJoint {
-    pub enc_proj: LinAffine,   // [d_model → joint_dim]    (512 → 640)
+    pub enc_proj: LinAffine,   // [d_model → joint_dim]    (512 → 640 for 110m)
     pub pred_proj: LinAffine,  // [pred_hidden → joint_dim]
     pub label_proj: LinAffine, // [joint_dim → vocab_size]
-    pub duration_proj: LinAffine, // [joint_dim → n_durations]
+    pub duration_proj: Option<LinAffine>, // [joint_dim → n_durations]; None for RNNT
 }
 
 /// CTC decoder head — single Conv1d-1×1 (i.e. a matrix multiply).
@@ -179,62 +247,114 @@ pub struct Parakeet {
     pub cfg: ParakeetConfig,
     pub subsampling: Subsampling,
     pub layers: Vec<ConformerLayer>,
-    pub ctc: CtcHead,
+    /// CTC head — present only on the hybrid TDT-CTC 110m. Pure TDT/RNNT
+    /// configs (600m-v3, 600m-en) have no CTC tower.
+    pub ctc: Option<CtcHead>,
     pub tdt_pred: TdtPrediction,
     pub tdt_joint: TdtJoint,
 }
 
 impl Parakeet {
-    /// Load from `nvidia/parakeet-tdt_ctc-110m` safetensors.
+    /// Load with the default 110M config (`ParakeetConfig::TDT_CTC_110M`).
+    /// Same as `load_with_config(path, ParakeetConfig::TDT_CTC_110M)`.
     pub fn load(path: &str) -> Result<Self> {
+        Self::load_with_config(path, ParakeetConfig::TDT_CTC_110M)
+    }
+
+    /// Load with an explicit config — choose `TDT_CTC_110M`, `TDT_600M_V3`,
+    /// or `RNNT_600M` from `ParakeetConfig`'s associated consts, or build a
+    /// custom one.  Validates every tensor shape against the config; a shape
+    /// mismatch surfaces as a typed error from `read_f32`.
+    pub fn load_with_config(path: &str, cfg: ParakeetConfig) -> Result<Self> {
         let bytes = std::fs::read(path).with_context(|| format!("read {path}"))?;
         let st = SafeTensors::deserialize(&bytes).with_context(|| format!("parse {path}"))?;
-        let cfg = ParakeetConfig::TDT_CTC_110M;
+        let c = cfg.subsampling_channels;
 
         // ── subsampling stem ──
         let subsampling = Subsampling {
-            conv1_w: read_f32(&st, "encoder_.subsampling_.conv1_.weight", &[256, 1, 3, 3])?,
-            conv1_b: read_f32(&st, "encoder_.subsampling_.conv1_.bias", &[256])?,
-            dw1_w: read_f32(&st, "encoder_.subsampling_.dw1_.weight", &[256, 1, 3, 3])?,
-            dw1_b: read_f32(&st, "encoder_.subsampling_.dw1_.bias", &[256])?,
-            conv2_w: read_f32(&st, "encoder_.subsampling_.conv2_.weight", &[256, 256, 1, 1])?,
-            conv2_b: read_f32(&st, "encoder_.subsampling_.conv2_.bias", &[256])?,
-            dw2_w: read_f32(&st, "encoder_.subsampling_.dw2_.weight", &[256, 1, 3, 3])?,
-            dw2_b: read_f32(&st, "encoder_.subsampling_.dw2_.bias", &[256])?,
-            conv3_w: read_f32(&st, "encoder_.subsampling_.conv3_.weight", &[256, 256, 1, 1])?,
-            conv3_b: read_f32(&st, "encoder_.subsampling_.conv3_.bias", &[256])?,
-            proj: build_affine(&st, "encoder_.subsampling_.proj_", 2560, cfg.d_model, true)?,
+            conv1_w: read_f32(&st, "encoder_.subsampling_.conv1_.weight", &[c, 1, 3, 3])?,
+            conv1_b: read_f32(&st, "encoder_.subsampling_.conv1_.bias", &[c])?,
+            dw1_w: read_f32(&st, "encoder_.subsampling_.dw1_.weight", &[c, 1, 3, 3])?,
+            dw1_b: read_f32(&st, "encoder_.subsampling_.dw1_.bias", &[c])?,
+            conv2_w: read_f32(&st, "encoder_.subsampling_.conv2_.weight", &[c, c, 1, 1])?,
+            conv2_b: read_f32(&st, "encoder_.subsampling_.conv2_.bias", &[c])?,
+            dw2_w: read_f32(&st, "encoder_.subsampling_.dw2_.weight", &[c, 1, 3, 3])?,
+            dw2_b: read_f32(&st, "encoder_.subsampling_.dw2_.bias", &[c])?,
+            conv3_w: read_f32(&st, "encoder_.subsampling_.conv3_.weight", &[c, c, 1, 1])?,
+            conv3_b: read_f32(&st, "encoder_.subsampling_.conv3_.bias", &[c])?,
+            proj: build_affine(&st, "encoder_.subsampling_.proj_", cfg.subsampling_proj_in(), cfg.d_model, true)?,
         };
 
-        // ── 17 Conformer blocks ──
+        // ── N Conformer blocks ──
         let mut layers = Vec::with_capacity(cfg.n_layers);
         for i in 0..cfg.n_layers {
             layers.push(load_conformer_layer(&st, i, &cfg)?);
         }
 
-        // ── CTC head ──
-        // proj_.weight has shape [1025, 512, 1] — Conv1d-1×1.  We treat it as a
-        // plain Affine [512 → 1025].
-        let ctc = CtcHead {
-            proj: build_affine_conv1d_1x1(&st, "ctc_decoder_.proj_", cfg.d_model, cfg.vocab_size, true)?,
+        // ── CTC head (only for the hybrid TDT-CTC 110m) ──
+        // proj_.weight has shape [vocab, d_model, 1] — Conv1d-1×1; treat as a
+        // plain Affine [d_model → vocab_size].
+        let ctc = if cfg.has_ctc {
+            Some(CtcHead {
+                proj: build_affine_conv1d_1x1(
+                    &st,
+                    "ctc_decoder_.proj_",
+                    cfg.d_model,
+                    cfg.vocab_size,
+                    true,
+                )?,
+            })
+        } else {
+            None
         };
 
-        // ── TDT prediction LSTM ──
+        // ── TDT prediction LSTM (1 or 2 stacked cells) ──
         let h = cfg.tdt_pred_hidden;
-        let tdt_pred = TdtPrediction {
-            embed: read_f32(&st, "prediction_.embed_.weight", &[cfg.vocab_size, h])?,
-            input_proj_w: read_f32(&st, "prediction_.lstm_.cells_.0.input_proj_.weight", &[4 * h, h])?,
-            input_proj_b: read_f32(&st, "prediction_.lstm_.cells_.0.input_proj_.bias", &[4 * h])?,
-            hidden_proj_w: read_f32(&st, "prediction_.lstm_.cells_.0.hidden_proj_.weight", &[4 * h, h])?,
-            hidden_proj_b: maybe_read_f32(&st, "prediction_.lstm_.cells_.0.hidden_proj_.bias", &[4 * h]),
-        };
+        let embed = read_f32(&st, "prediction_.embed_.weight", &[cfg.vocab_size, h])?;
+        let mut cells = Vec::with_capacity(cfg.num_lstm_layers);
+        for l in 0..cfg.num_lstm_layers {
+            cells.push(LstmCell {
+                input_proj_w: read_f32(
+                    &st,
+                    &format!("prediction_.lstm_.cells_.{l}.input_proj_.weight"),
+                    &[4 * h, h],
+                )?,
+                input_proj_b: read_f32(
+                    &st,
+                    &format!("prediction_.lstm_.cells_.{l}.input_proj_.bias"),
+                    &[4 * h],
+                )?,
+                hidden_proj_w: read_f32(
+                    &st,
+                    &format!("prediction_.lstm_.cells_.{l}.hidden_proj_.weight"),
+                    &[4 * h, h],
+                )?,
+                hidden_proj_b: maybe_read_f32(
+                    &st,
+                    &format!("prediction_.lstm_.cells_.{l}.hidden_proj_.bias"),
+                    &[4 * h],
+                ),
+            });
+        }
+        let tdt_pred = TdtPrediction { embed, cells };
 
-        // ── TDT joint network ──
+        // ── Joint network ── (duration head omitted for pure-RNNT configs)
+        let duration_proj = if cfg.has_tdt {
+            Some(build_affine(
+                &st,
+                "tdt_joint_.duration_proj_",
+                cfg.tdt_joint_dim,
+                cfg.tdt_n_durations,
+                true,
+            )?)
+        } else {
+            None
+        };
         let tdt_joint = TdtJoint {
             enc_proj:      build_affine(&st, "tdt_joint_.enc_proj_",      cfg.d_model,       cfg.tdt_joint_dim, true)?,
             pred_proj:     build_affine(&st, "tdt_joint_.pred_proj_",     h,                 cfg.tdt_joint_dim, true)?,
             label_proj:    build_affine(&st, "tdt_joint_.label_proj_",    cfg.tdt_joint_dim, cfg.vocab_size,    true)?,
-            duration_proj: build_affine(&st, "tdt_joint_.duration_proj_", cfg.tdt_joint_dim, cfg.tdt_n_durations, true)?,
+            duration_proj,
         };
 
         Ok(Self { cfg, subsampling, layers, ctc, tdt_pred, tdt_joint })
@@ -581,10 +701,16 @@ impl Parakeet {
     }
 
     /// CTC path: encoder output `[T, d_model]` → vocab logits `[T, vocab_size]`
-    /// → greedy collapse → token IDs.
+    /// → greedy collapse → token IDs. Panics on configs without a CTC head
+    /// (600m-v3, 600m-en); callers should check `cfg.has_ctc` first or use
+    /// `transcribe_tdt` instead.
     pub fn transcribe_ctc(&self, mel: &[Vec<f32>], vocab: &ParakeetVocab) -> String {
         let enc = self.encode(mel);
-        let logits = self.ctc.proj.apply(&enc);
+        let ctc = self
+            .ctc
+            .as_ref()
+            .expect("transcribe_ctc requires a CTC head; this config has none");
+        let logits = ctc.proj.apply(&enc);
         let tokens = ctc_greedy_decode(&logits, self.cfg.blank_id);
         vocab.decode(&tokens)
     }
@@ -634,18 +760,19 @@ pub fn tdt_greedy_decode(model: &Parakeet, enc: &[Vec<f32>]) -> Vec<u32> {
     let hidden = cfg.tdt_pred_hidden;
     let joint_dim = cfg.tdt_joint_dim;
     let vocab = cfg.vocab_size;
-    let n_dur = cfg.tdt_n_durations;
+    let n_dur = cfg.tdt_n_durations.max(1); // duration scratch is unused for RNNT
+    let n_cells = cfg.num_lstm_layers;
     let total_frames = enc.len();
     let mut out: Vec<u32> = Vec::with_capacity(total_frames / 2);
 
     // Pre-project every encoder frame; the joint reuses these rows per emit.
     let enc_proj_all = model.tdt_joint.enc_proj.apply(enc);
 
-    // LSTM state — single-cell, zero-initialised per utterance.
-    let mut h = vec![0.0f32; hidden];
-    let mut c = vec![0.0f32; hidden];
-    let mut h_save = vec![0.0f32; hidden];
-    let mut c_save = vec![0.0f32; hidden];
+    // LSTM state — one (h, c) pair per cell, zero-initialised per utterance.
+    let mut h_stack: Vec<Vec<f32>> = (0..n_cells).map(|_| vec![0.0f32; hidden]).collect();
+    let mut c_stack: Vec<Vec<f32>> = (0..n_cells).map(|_| vec![0.0f32; hidden]).collect();
+    let mut h_save: Vec<Vec<f32>> = (0..n_cells).map(|_| vec![0.0f32; hidden]).collect();
+    let mut c_save: Vec<Vec<f32>> = (0..n_cells).map(|_| vec![0.0f32; hidden]).collect();
     let mut last_token: u32 = blank;
 
     // Scratch buffers (re-used across every emit attempt — saves ~30·N
@@ -662,32 +789,59 @@ pub fn tdt_greedy_decode(model: &Parakeet, enc: &[Vec<f32>]) -> Vec<u32> {
         let mut frame_advanced = false;
         for _sym in 0..TDT_MAX_SYMBOLS_PER_STEP {
             // Snapshot LSTM state so we can roll back if this turn was a blank.
-            h_save.copy_from_slice(&h);
-            c_save.copy_from_slice(&c);
+            for l in 0..n_cells {
+                h_save[l].copy_from_slice(&h_stack[l]);
+                c_save[l].copy_from_slice(&c_stack[l]);
+            }
 
-            // Embedding lookup + LSTM step on the last emitted (or seed) token.
+            // Embedding lookup + N-cell LSTM step on the last emitted (or seed) token.
             let embed_row = &model.tdt_pred.embed
                 [(last_token as usize) * hidden..((last_token as usize) + 1) * hidden];
-            lstm_step(&model.tdt_pred, embed_row, &mut h, &mut c);
+            // Cell 0 takes the embedding; each subsequent cell takes the prior
+            // cell's output h.  Standard stacked-LSTM walk.
+            let mut input_owned: Option<Vec<f32>> = None;
+            for l in 0..n_cells {
+                let (h_l, rest) = h_stack.split_at_mut(l + 1);
+                let _ = rest;
+                let h_curr = &mut h_l[l];
+                let c_curr = &mut c_stack[l];
+                let x_l: &[f32] = if l == 0 {
+                    embed_row
+                } else {
+                    input_owned.as_deref().unwrap()
+                };
+                lstm_cell_step(&model.tdt_pred.cells[l], x_l, h_curr, c_curr);
+                if l + 1 < n_cells {
+                    input_owned = Some(h_curr.clone());
+                }
+            }
+            // Top-of-stack h drives the joint network.
+            let h_top = h_stack.last().unwrap();
 
-            // Joint: relu(enc_proj_t + pred_proj(h)) → (label_logits, dur_logits)
-            model.tdt_joint.pred_proj.frame(&h, &mut pred_t);
+            // Joint: relu(enc_proj_t + pred_proj(h_top)) → (label_logits, dur_logits)
+            model.tdt_joint.pred_proj.frame(h_top, &mut pred_t);
             for k in 0..joint_dim {
                 let v = enc_t[k] + pred_t[k];
                 joint[k] = if v > 0.0 { v } else { 0.0 };
             }
             model.tdt_joint.label_proj.frame(&joint, &mut label_logits);
-            model.tdt_joint.duration_proj.frame(&joint, &mut dur_logits);
+            // Duration head only exists in TDT configs; pure RNNT skips it
+            // and emits exactly one symbol per advanced frame.
+            let skip = if let Some(dp) = &model.tdt_joint.duration_proj {
+                dp.frame(&joint, &mut dur_logits);
+                argmax(&dur_logits)
+            } else {
+                1
+            };
 
             let token_id = argmax(&label_logits) as u32;
-            let dur_idx = argmax(&dur_logits);
-            // For parakeet-tdt-ctc-110m, durations[i] = i (n_durations = 5).
-            let skip = dur_idx;
 
             if token_id == blank {
                 // Blank: roll back the LSTM step, advance time.
-                h.copy_from_slice(&h_save);
-                c.copy_from_slice(&c_save);
+                for l in 0..n_cells {
+                    h_stack[l].copy_from_slice(&h_save[l]);
+                    c_stack[l].copy_from_slice(&c_save[l]);
+                }
                 t += skip.max(1);
                 frame_advanced = true;
                 break;
@@ -717,11 +871,12 @@ pub fn tdt_greedy_decode(model: &Parakeet, enc: &[Vec<f32>]) -> Vec<u32> {
 /// chunks `[i, f, g, o]` from a `4·H` pre-activation, then
 /// `c' = σ(f)·c + σ(i)·tanh(g)`, `h' = σ(o)·tanh(c')`.
 ///
-/// `x` is the embedded last-token row (length H); `h`, `c` are mutated in
-/// place. The two `[4·H, H]` matmuls run row-parallel via Rayon with an
-/// AVX2+FMA inner dot product — at H=640 each matmul is ~1.6 M MACs and
-/// the row-independent work fits Rayon's `par_chunks_mut` pattern.
-fn lstm_step(pred: &TdtPrediction, x: &[f32], h: &mut [f32], c: &mut [f32]) {
+/// `x` is the cell's input (token embedding for cell 0, previous cell's h for
+/// stacked cells); `h`, `c` are mutated in place. The two `[4·H, H]` matmuls
+/// run row-parallel via Rayon with an AVX2+FMA inner dot product — at H=640
+/// each matmul is ~1.6 M MACs and the row-independent work fits Rayon's
+/// `par_chunks_mut` pattern.
+fn lstm_cell_step(cell: &LstmCell, x: &[f32], h: &mut [f32], c: &mut [f32]) {
     use rayon::prelude::*;
     let hh = h.len();
     debug_assert_eq!(x.len(), hh);
@@ -729,12 +884,10 @@ fn lstm_step(pred: &TdtPrediction, x: &[f32], h: &mut [f32], c: &mut [f32]) {
     let four_h = 4 * hh;
 
     let mut gates = vec![0.0f32; four_h];
-    // Snapshot h before mutating; the closures capture it as a borrow.
-    // We then read x and pre.input_proj_w / pre.hidden_proj_w inside each row.
-    let in_w = &pred.input_proj_w;
-    let in_b = &pred.input_proj_b;
-    let hd_w = &pred.hidden_proj_w;
-    let hd_b = pred.hidden_proj_b.as_deref();
+    let in_w = &cell.input_proj_w;
+    let in_b = &cell.input_proj_b;
+    let hd_w = &cell.hidden_proj_w;
+    let hd_b = cell.hidden_proj_b.as_deref();
     let h_ro: &[f32] = h;
     let x_ro: &[f32] = x;
 
@@ -1113,10 +1266,28 @@ mod tests {
         assert_eq!(l0.conv.pointwise1.out_dim(), 1024); // GLU input → split into 2×512
         assert_eq!(l0.conv.depthwise_w.len(), 512 * 1 * 9);
         // CTC + TDT heads:
-        assert_eq!(p.ctc.proj.out_dim(), 1025);
+        assert_eq!(
+            p.ctc
+                .as_ref()
+                .expect("TDT_CTC_110M has a CTC head")
+                .proj
+                .out_dim(),
+            1025,
+        );
         assert_eq!(p.tdt_joint.label_proj.out_dim(), 1025);
-        assert_eq!(p.tdt_joint.duration_proj.out_dim(), 5);
+        assert_eq!(
+            p.tdt_joint
+                .duration_proj
+                .as_ref()
+                .expect("TDT_CTC_110M has a duration head")
+                .out_dim(),
+            5,
+        );
         assert_eq!(p.tdt_pred.embed.len(), 1025 * 640);
+        // 110m has a single LSTM cell; 600m has two — sanity-check the
+        // stacked-LSTM refactor preserved the 110m shape.
+        assert_eq!(p.tdt_pred.cells.len(), 1);
+        assert_eq!(p.cfg.num_lstm_layers, 1);
     }
 
     #[test]
