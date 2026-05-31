@@ -34,3 +34,7 @@ pub mod whisper_mel;
 
 /// Whisper byte-level BPE detokenizer (id stream → UTF-8 text).
 pub mod whisper_bpe;
+
+/// whisper.cpp's GGML model-file loader. Translates pre-quantised weights
+/// (F16 / Q8_0) into our `WhisperRotor` slots.
+pub mod whisper_ggml;
