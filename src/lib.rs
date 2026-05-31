@@ -23,3 +23,7 @@ pub mod model;
 pub mod rotor;
 pub mod scan;
 pub mod streaming;
+
+/// whisper-tiny.en weights, loaded onto the rotor architecture (reexpression: same
+/// matrices, attention recurrence form). See module docs for the design.
+pub mod whisper_rotor;

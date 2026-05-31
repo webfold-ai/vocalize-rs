@@ -84,12 +84,12 @@ impl Lcg {
 /// — falling back to scalar on non-AVX2 hardware. The previous `wide::f32x8` path
 /// regressed (16+ scalar `as f32` per chunk) because `wide` lacked a SIMD i8→f32
 /// conversion; the intrinsics version restores the cache-fit + bandwidth advantage.
-struct Affine {
-    w_i8: Vec<i8>,
-    scale: Vec<f32>,
-    b: Vec<f32>,
-    in_dim: usize,
-    out_dim: usize,
+pub(crate) struct Affine {
+    pub(crate) w_i8: Vec<i8>,
+    pub(crate) scale: Vec<f32>,
+    pub(crate) b: Vec<f32>,
+    pub(crate) in_dim: usize,
+    pub(crate) out_dim: usize,
 }
 
 /// Mixed-precision dot product `Σ_i x[i] * (w_i8[i] as f32)`. AVX2+FMA fast path
@@ -148,7 +148,7 @@ impl Affine {
     }
 
     /// Quantise an fp32 weight tensor to symmetric per-row int8 at load time.
-    fn from_fp32(w_fp32: &[f32], b: Vec<f32>, in_dim: usize, out_dim: usize) -> Self {
+    pub(crate) fn from_fp32(w_fp32: &[f32], b: Vec<f32>, in_dim: usize, out_dim: usize) -> Self {
         assert_eq!(w_fp32.len(), in_dim * out_dim);
         let mut w_i8 = Vec::with_capacity(in_dim * out_dim);
         let mut scale = Vec::with_capacity(out_dim);
@@ -168,7 +168,7 @@ impl Affine {
     /// One frame: `out[o] = b[o] + scale[o] * Σ_i x[i] * w_i8[o,i]`. Dequant scale
     /// applied once per row, outside the inner dot product so the i8 weights stay
     /// packed through the whole SIMD reduction.
-    fn frame(&self, x: &[f32], out: &mut [f32]) {
+    pub(crate) fn frame(&self, x: &[f32], out: &mut [f32]) {
         let n = self.in_dim;
         for o in 0..self.out_dim {
             let row = &self.w_i8[o * n..(o + 1) * n];
@@ -182,7 +182,7 @@ impl Affine {
     /// the mixer's scan, which lives outside `Affine`); the SIMD'd inner loop
     /// is small enough that Rayon's adaptive splitting will batch frames into
     /// thread-local chunks rather than spawn-per-frame.
-    fn apply(&self, seq: &[Vec<f32>]) -> Vec<Vec<f32>> {
+    pub(crate) fn apply(&self, seq: &[Vec<f32>]) -> Vec<Vec<f32>> {
         use rayon::prelude::*;
         seq.par_iter()
             .map(|x| {
@@ -195,20 +195,26 @@ impl Affine {
 }
 
 /// **Normalize** (LayerNorm over the feature dim): `(x−μ)/√(σ²+eps)·w + b`, biased var (÷d).
-struct Normalize {
-    w: Vec<f32>,
-    b: Vec<f32>,
-    eps: f32,
+pub(crate) struct Normalize {
+    pub(crate) w: Vec<f32>,
+    pub(crate) b: Vec<f32>,
+    pub(crate) eps: f32,
 }
 impl Normalize {
-    fn unit(d: usize) -> Self {
+    pub(crate) fn unit(d: usize) -> Self {
         Normalize {
             w: vec![1.0; d],
             b: vec![0.0; d],
             eps: 1e-5,
         }
     }
-    fn apply(&self, seq: &[Vec<f32>]) -> Vec<Vec<f32>> {
+    /// Construct from explicit γ/β weights (the LayerNorm parameters as stored in a
+    /// checkpoint). `eps` defaults to 1e-5; whisper uses 1e-5 throughout.
+    pub(crate) fn from_weights(w: Vec<f32>, b: Vec<f32>) -> Self {
+        debug_assert_eq!(w.len(), b.len());
+        Normalize { w, b, eps: 1e-5 }
+    }
+    pub(crate) fn apply(&self, seq: &[Vec<f32>]) -> Vec<Vec<f32>> {
         seq.iter()
             .map(|x| {
                 let d = x.len();
