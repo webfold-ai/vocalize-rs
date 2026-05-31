@@ -1099,6 +1099,167 @@ impl WhisperRotor {
 // a running state (S, z) so each step is constant work in N.
 // ════════════════════════════════════════════════════════════════════════════
 
+// ════════════════════════════════════════════════════════════════════════════
+// Decoder self-attention HashMap cache — γ̂⇄W substitute substrate.
+//
+// Per `[[reference-platonic-form-is-hashmap]]`: the "platonic form" in Rust is
+// `HashMap<key, value>` keyed by a stable quantisation of the input.  This is
+// the substrate; population happens via a separate calibration pass over a
+// corpus, consumption happens in `decoder_step_cached` with cache-hit shortcut
+// + softmax fallback on miss.
+//
+// **Architectural caveat (logged in commit message + memory).** Decoder
+// self-attention output at (layer L, step t) depends on the full prior KV
+// state at that layer, NOT just the input row.  Keying on input row alone
+// gives a cache that is:
+//   * **Within-utterance**: correct (KV state IS recomputed from the same
+//     sequence) — but redundant with the transcript cache.
+//   * **Cross-utterance**: algebraically WRONG if it hits — the cached
+//     output was computed against a different KV history.
+// We populate + measure anyway; the empirical hit rate on held-out audio
+// is the actual answer.  If 0% (predicted), the path forward is encoder
+// optimisation, not decoder memoization.
+
+/// Stable quantisation scale: f32 → i16 by `(x * 1000.0).round().clamp(...)`.
+/// After LayerNorm, hidden state values land roughly in [-3, +3]; scale=1000
+/// gives ±3000 i16 range with 1e-3 resolution.  Cross-utterance hashmap hits
+/// require values to land in the same i16 bin, which is very unlikely on
+/// continuous f32 distributions.
+const ATTN_CACHE_SCALE: f32 = 1000.0;
+
+/// Quantise an f32 row to i16 keys.  Used by `DecoderAttnCache`.
+fn quantise_row_i16(row: &[f32]) -> Vec<i16> {
+    row.iter()
+        .map(|&v| (v * ATTN_CACHE_SCALE).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16)
+        .collect()
+}
+
+/// Per-layer per-step lookup table for decoder self-attention outputs.
+/// Key: `(layer_idx, quantised pre-self-attn h_ln row)`.
+/// Value: post-self-attn output row.
+pub struct DecoderAttnCache {
+    table: std::collections::HashMap<(usize, Vec<i16>), Vec<f32>>,
+    hits: std::cell::Cell<u64>,
+    misses: std::cell::Cell<u64>,
+}
+
+impl DecoderAttnCache {
+    pub fn new() -> Self {
+        Self {
+            table: std::collections::HashMap::new(),
+            hits: std::cell::Cell::new(0),
+            misses: std::cell::Cell::new(0),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.table.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.table.is_empty()
+    }
+
+    pub fn stats(&self) -> (u64, u64) {
+        (self.hits.get(), self.misses.get())
+    }
+
+    pub fn reset_stats(&self) {
+        self.hits.set(0);
+        self.misses.set(0);
+    }
+
+    /// Record an (input, output) pair from a calibration pass.
+    pub fn record(&mut self, layer: usize, row: &[f32], output: Vec<f32>) {
+        let key = quantise_row_i16(row);
+        self.table.insert((layer, key), output);
+    }
+
+    /// Look up; bumps hits/misses counter for empirical measurement.
+    pub fn lookup(&self, layer: usize, row: &[f32]) -> Option<&[f32]> {
+        let key = quantise_row_i16(row);
+        match self.table.get(&(layer, key)) {
+            Some(v) => {
+                self.hits.set(self.hits.get() + 1);
+                Some(v.as_slice())
+            }
+            None => {
+                self.misses.set(self.misses.get() + 1);
+                None
+            }
+        }
+    }
+
+    /// **Hand-rolled binary format** — no bincode/serde dep.
+    /// Header: magic "VDAC" (4 bytes) + version u32 (LE) + entry_count u64 (LE)
+    /// Per entry: layer_id u32 + key_dim u32 + key_dim × i16 + value_dim u32 + value_dim × f32
+    pub fn save(&self, path: &str) -> anyhow::Result<()> {
+        use std::io::Write;
+        let mut f = std::fs::File::create(path)?;
+        f.write_all(b"VDAC")?;
+        f.write_all(&1u32.to_le_bytes())?;
+        f.write_all(&(self.table.len() as u64).to_le_bytes())?;
+        for ((layer, key), value) in &self.table {
+            f.write_all(&(*layer as u32).to_le_bytes())?;
+            f.write_all(&(key.len() as u32).to_le_bytes())?;
+            for &k in key {
+                f.write_all(&k.to_le_bytes())?;
+            }
+            f.write_all(&(value.len() as u32).to_le_bytes())?;
+            for &v in value {
+                f.write_all(&v.to_le_bytes())?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn load(path: &str) -> anyhow::Result<Self> {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)?.read_to_end(&mut bytes)?;
+        if bytes.len() < 16 || &bytes[..4] != b"VDAC" {
+            anyhow::bail!("not a VDAC cache file: {path}");
+        }
+        let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        if version != 1 {
+            anyhow::bail!("VDAC version {version} unsupported");
+        }
+        let entry_count = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
+        let mut pos = 16usize;
+        let mut table = std::collections::HashMap::with_capacity(entry_count);
+        for _ in 0..entry_count {
+            let layer = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            let key_dim = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            let mut key = Vec::with_capacity(key_dim);
+            for _ in 0..key_dim {
+                key.push(i16::from_le_bytes(bytes[pos..pos + 2].try_into().unwrap()));
+                pos += 2;
+            }
+            let value_dim = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            let mut value = Vec::with_capacity(value_dim);
+            for _ in 0..value_dim {
+                value.push(f32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()));
+                pos += 4;
+            }
+            table.insert((layer, key), value);
+        }
+        Ok(Self {
+            table,
+            hits: std::cell::Cell::new(0),
+            misses: std::cell::Cell::new(0),
+        })
+    }
+}
+
+impl Default for DecoderAttnCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Per-layer K/V memoization cache for decoder self-attention.  Identical math
 /// to running the softmax decoder over the whole prefix each step; this cache
 /// just records each step's K and V row projections so the next step skips
@@ -1458,13 +1619,34 @@ impl WhisperRotor {
         bpe: &crate::whisper_bpe::WhisperBpe,
         max_new_tokens: usize,
     ) -> String {
+        self.transcribe_from_encoder_with_attn_cache(enc_out, bpe, max_new_tokens, AttnCacheMode::None)
+    }
+
+    /// Variant that threads the decoder self-attn HashMap through.
+    /// `Record`: each step's (layer, h_ln_input) → self-attn output is stored.
+    /// `Lookup`: each step's lookup is attempted; on hit, the cached output
+    ///   replaces softmax_attn for that (layer, step); on miss, softmax runs.
+    /// `None`: vanilla production path.
+    ///
+    /// **CAUTION** (logged): the cache key omits the prior KV state, so cache
+    /// hits across utterances would substitute outputs computed under a
+    /// different attention history.  This produces incorrect transcripts if
+    /// hits actually occur cross-utterance.  Empirical hit rate measurement
+    /// is the point of this entry point.
+    pub fn transcribe_from_encoder_with_attn_cache<'a>(
+        &self,
+        enc_out: &[Vec<f32>],
+        bpe: &crate::whisper_bpe::WhisperBpe,
+        max_new_tokens: usize,
+        mut mode: AttnCacheMode<'a>,
+    ) -> String {
         use special_tokens::*;
         let cross = self.project_cross_kv(enc_out);
         let mut kv = KvCache::new(self.cfg.n_decoder_layers);
         let prompt: [u32; 2] = [SOT, NO_TIMESTAMPS];
         let mut last_logits = vec![0.0f32; self.cfg.vocab_size];
         for (pos, &tok) in prompt.iter().enumerate() {
-            last_logits = self.decoder_step_cached(tok, pos, &mut kv, &cross);
+            last_logits = self.decoder_step_cached_with_attn(tok, pos, &mut kv, &cross, &mut mode);
         }
         let mut tokens: Vec<u32> = prompt.to_vec();
         let cap = (prompt.len() + max_new_tokens).min(self.cfg.max_target_positions);
@@ -1474,10 +1656,98 @@ impl WhisperRotor {
                 break;
             }
             tokens.push(next);
-            last_logits = self.decoder_step_cached(next, tokens.len() - 1, &mut kv, &cross);
+            last_logits = self.decoder_step_cached_with_attn(next, tokens.len() - 1, &mut kv, &cross, &mut mode);
         }
         bpe.decode(&tokens[prompt.len()..])
     }
+
+    /// Step variant that uses the DecoderAttnCache.  Same as
+    /// `decoder_step_cached` but with the self-attn hook.
+    fn decoder_step_cached_with_attn(
+        &self,
+        token: u32,
+        pos: usize,
+        kv: &mut KvCache,
+        cross: &CrossKV,
+        mode: &mut AttnCacheMode,
+    ) -> Vec<f32> {
+        let d = self.cfg.d_model;
+        let tok_row = &self.dec_tok_embed[(token as usize) * d..(token as usize + 1) * d];
+        let pos_row = &self.dec_pos_embed[pos * d..(pos + 1) * d];
+        let mut x: Vec<f32> = tok_row.iter().zip(pos_row).map(|(a, b)| a + b).collect();
+
+        for (li, layer) in self.dec_layers.iter().enumerate() {
+            let h_ln = apply_ln_row(&layer.self_attn_ln, &x);
+
+            // K/V always projected + appended (future steps still need them).
+            let k_new = layer
+                .self_attn
+                .k
+                .apply(&[h_ln.clone()])
+                .into_iter()
+                .next()
+                .expect("single-row k proj");
+            let v_new = layer
+                .self_attn
+                .v
+                .apply(&[h_ln.clone()])
+                .into_iter()
+                .next()
+                .expect("single-row v proj");
+            kv.k[li].push(k_new);
+            kv.v[li].push(v_new);
+
+            // Self-attn: try cache lookup if in Lookup mode.
+            let h_attn = match mode {
+                AttnCacheMode::Lookup(cache) => match cache.lookup(li, &h_ln) {
+                    Some(cached) => cached.to_vec(),
+                    None => cross_attn_row(&layer.self_attn, &h_ln, &kv.k[li], &kv.v[li]),
+                },
+                _ => cross_attn_row(&layer.self_attn, &h_ln, &kv.k[li], &kv.v[li]),
+            };
+            // Record (h_ln → h_attn) if calibrating.
+            if let AttnCacheMode::Record(cache) = mode {
+                cache.record(li, &h_ln, h_attn.clone());
+            }
+
+            for (a, b) in x.iter_mut().zip(&h_attn) {
+                *a += *b;
+            }
+            let h_ln = apply_ln_row(&layer.encoder_attn_ln, &x);
+            let h_cross = cross_attn_row(&layer.encoder_attn, &h_ln, &cross.k[li], &cross.v[li]);
+            for (a, b) in x.iter_mut().zip(h_cross) {
+                *a += b;
+            }
+            let h_ln = apply_ln_row(&layer.final_ln, &x);
+            let h_mlp = mlp_row(&layer.mlp, &h_ln);
+            for (a, b) in x.iter_mut().zip(h_mlp) {
+                *a += b;
+            }
+        }
+
+        let x_norm = apply_ln_row(&self.dec_final_ln, &x);
+        let vocab = self.cfg.vocab_size;
+        use rayon::prelude::*;
+        (0..vocab)
+            .into_par_iter()
+            .map(|v| {
+                let row = &self.dec_tok_embed[v * d..(v + 1) * d];
+                let mut s = 0.0f32;
+                for j in 0..d {
+                    s += x_norm[j] * row[j];
+                }
+                s
+            })
+            .collect()
+    }
+}
+
+/// Mode for the decoder's self-attention HashMap cache. Lifetime carries the
+/// cache reference; the engine owns the cache and passes it in via `mode`.
+pub enum AttnCacheMode<'a> {
+    None,
+    Record(&'a mut DecoderAttnCache),
+    Lookup(&'a DecoderAttnCache),
 }
 
 #[inline]
