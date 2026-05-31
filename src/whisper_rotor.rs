@@ -1446,6 +1446,38 @@ impl WhisperRotor {
         let tokens = self.transcribe_tokens(&feats, max_new_tokens);
         bpe.decode(&tokens)
     }
+
+    /// Decoder-only: run the autoregressive loop against a pre-computed encoder
+    /// output (skip the conv1d + transformer encoder stack).  Used by the
+    /// `WhisperRotorEngine`'s encoder HashMap cache — the cache stores
+    /// `Vec<Vec<f32>>` encoder rows by audio hash, and this entry point
+    /// consumes them directly.  Detokenised by `bpe`.
+    pub fn transcribe_from_encoder(
+        &self,
+        enc_out: &[Vec<f32>],
+        bpe: &crate::whisper_bpe::WhisperBpe,
+        max_new_tokens: usize,
+    ) -> String {
+        use special_tokens::*;
+        let cross = self.project_cross_kv(enc_out);
+        let mut kv = KvCache::new(self.cfg.n_decoder_layers);
+        let prompt: [u32; 2] = [SOT, NO_TIMESTAMPS];
+        let mut last_logits = vec![0.0f32; self.cfg.vocab_size];
+        for (pos, &tok) in prompt.iter().enumerate() {
+            last_logits = self.decoder_step_cached(tok, pos, &mut kv, &cross);
+        }
+        let mut tokens: Vec<u32> = prompt.to_vec();
+        let cap = (prompt.len() + max_new_tokens).min(self.cfg.max_target_positions);
+        while tokens.len() < cap {
+            let next = argmax(&last_logits);
+            if next == EOT {
+                break;
+            }
+            tokens.push(next);
+            last_logits = self.decoder_step_cached(next, tokens.len() - 1, &mut kv, &cross);
+        }
+        bpe.decode(&tokens[prompt.len()..])
+    }
 }
 
 #[inline]

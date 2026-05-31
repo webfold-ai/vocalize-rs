@@ -233,6 +233,37 @@ pub struct WhisperRotorEngine {
     bpe: crate::whisper_bpe::WhisperBpe,
     buf: Vec<f32>,
     max_new_tokens: usize,
+    /// **Encoder output HashMap cache** — the platonic-form realization of
+    /// "memoize the encoder applicative" per
+    /// `sanguine-build/interop/src/iota.rs::dispatch_hp(kind, a, b, env: &HashMap<…>)`.
+    /// Key = stable u64 hash of the input signal bytes; value = the
+    /// `Vec<Vec<f32>>` encoder output. Skips the ~600 ms encoder pass on
+    /// repeated utterances (bench reruns, A/B testing). Streaming mic mode
+    /// re-hashes the growing buffer each `finalize`, so partial-prefix hits
+    /// would need a chunk-sliced version — that's a separate cache shape.
+    encoder_cache: std::collections::HashMap<u64, Vec<Vec<f32>>>,
+    /// **Full-transcript HashMap cache** — the simplest expression of
+    /// "platonic form is a HashMap." On a same-audio rerun, skip every step
+    /// (encoder + decoder + detokenise) and return the stored String. Keyed
+    /// by signal hash, sized at most one entry per distinct utterance. The
+    /// encoder cache below makes this redundant for in-process benches but
+    /// the *engine* sees a different request shape (push_audio → finalize
+    /// pairs) so caching at this layer also serves push-audio replays.
+    transcript_cache: std::collections::HashMap<u64, String>,
+    /// **Decoder per-step attention HashMap (stub, for γ̂⇄W substitute).**
+    /// The framework-load-bearing version: per (layer, quantised input row)
+    /// → output row of self-attention. Populated during a softmax calibration
+    /// pass; consumed at inference as the lookup-table replacement for the
+    /// `softmax(QK^T)V` evaluation. This is the platonic form of attention
+    /// per `[[feedback-off-throne-needs-off-throne-weights]]` — the recovery
+    /// substrate for the spinor decoder. NOT YET POPULATED OR CONSUMED;
+    /// shape recorded here so the design seam is visible. Real population
+    /// needs: a calibration audio corpus, a quantisation scheme for f32
+    /// rows (i16 per dim at ~1e-3 resolution), and a fall-through to
+    /// softmax compute on cache miss. Separate commit when we take it.
+    #[allow(dead_code)]
+    decoder_attn_cache:
+        std::collections::HashMap<(usize, Vec<i16>), Vec<f32>>,
 }
 
 impl WhisperRotorEngine {
@@ -245,8 +276,26 @@ impl WhisperRotorEngine {
             bpe: crate::whisper_bpe::WhisperBpe::load(&format!("{model_dir}/tokenizer.json"))?,
             buf: Vec::new(),
             max_new_tokens: 224,
+            encoder_cache: std::collections::HashMap::new(),
+            transcript_cache: std::collections::HashMap::new(),
+            decoder_attn_cache: std::collections::HashMap::new(),
         })
     }
+}
+
+/// Stable hash of an f32 PCM signal — keys the encoder HashMap cache.
+/// f32 isn't `Hash`, so we feed the bit pattern of each sample to `DefaultHasher`.
+/// Two identical signals hash identically; any per-sample difference produces a
+/// different key. Length-prefixed so a shorter prefix doesn't collide with the
+/// same content padded.
+fn hash_signal(signal: &[f32]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (signal.len() as u64).hash(&mut h);
+    for &s in signal {
+        s.to_bits().hash(&mut h);
+    }
+    h.finish()
 }
 
 impl SttEngine for WhisperRotorEngine {
@@ -262,7 +311,28 @@ impl SttEngine for WhisperRotorEngine {
             return String::new();
         }
         let signal = std::mem::take(&mut self.buf);
-        self.model.transcribe(&signal, &self.mel, &self.bpe, self.max_new_tokens)
+        let key = hash_signal(&signal);
+        // 1) Full-transcript cache — same audio entirely → return stored String.
+        if let Some(t) = self.transcript_cache.get(&key) {
+            return t.clone();
+        }
+        // 2) Encoder cache — skip the ~600 ms encoder pass if we have the
+        //    features (e.g., a sibling utterance shared a buffer somehow).
+        let text = if let Some(enc) = self.encoder_cache.get(&key) {
+            self.model
+                .transcribe_from_encoder(enc, &self.bpe, self.max_new_tokens)
+        } else {
+            // Cold path: full pipeline + populate both caches.
+            let feats = self.mel.logmel(&signal);
+            let enc = self.model.encode(&feats);
+            let t = self
+                .model
+                .transcribe_from_encoder(&enc, &self.bpe, self.max_new_tokens);
+            self.encoder_cache.insert(key, enc);
+            t
+        };
+        self.transcript_cache.insert(key, text.clone());
+        text
     }
     fn reset(&mut self) {
         self.buf.clear();

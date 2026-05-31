@@ -46,26 +46,68 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
-    let t_load = Instant::now();
-    let mut eng: Box<dyn SttEngine> = if use_whisper_rotor {
-        // whisper-tiny.en's weights running on our rotor INT8+AVX2 matmul backbone.
-        // No whisper.cpp / no candle — pure Rust reexpression. Accuracy matches the
-        // upstream HF weights bit-for-bit on the matrices; the only delta is the
-        // INT8 symmetric quant on Q/K/V/O/fc1/fc2 (~2.1% greedy flips per
-        // [[project-quant-flawstore-tax]]).
-        println!("Model:  whisper-tiny.en (rotor reexpression) {whisper_dir}");
-        Box::new(vocalize::engine::WhisperRotorEngine::load_from_dir(&whisper_dir)?)
-    } else {
-        // Sovereign rotor SSM. `--model` → $VOCALIZE_MODEL → models/rotor.safetensors.
-        let ckpt = model_ckpt
+    // ── Engine dispatch: HashMap as the platonic form ─────────────────────
+    //
+    // Mirrors the `dispatch_hp(kind, a, b, env: &HashMap<…>)` pattern from
+    // `sanguine-build/interop/src/iota.rs`: an enum/key selects which factory
+    // builds an SttEngine, the named bindings live in the env HashMap, and
+    // there is exactly one dispatch site. Adding a new engine variant is a
+    // single line in the table — no if/else chain to grow, no new dispatch
+    // code to write.  This is the platonic form for engine selection;
+    // operation dispatch (attention etc.) follows the same shape one layer
+    // down.
+    use std::collections::HashMap;
+    type EngineKey = &'static str;
+    struct EngineCtx<'a> {
+        model_ckpt: Option<String>,
+        whisper_dir: String,
+        streaming: bool, // mic or stream-bench → streaming engine variant
+        _phantom: std::marker::PhantomData<&'a ()>,
+    }
+    type EngineFactory = fn(&EngineCtx<'_>) -> anyhow::Result<Box<dyn SttEngine>>;
+    let mut engines: HashMap<EngineKey, EngineFactory> = HashMap::new();
+    engines.insert("whisper-rotor", |ctx| {
+        // whisper-tiny.en's weights on our rotor INT8+AVX2 matmul backbone.
+        // No whisper.cpp / no candle — pure Rust reexpression.
+        println!("Model:  whisper-tiny.en (rotor reexpression) {}", ctx.whisper_dir);
+        Ok(Box::new(vocalize::engine::WhisperRotorEngine::load_from_dir(&ctx.whisper_dir)?)
+            as Box<dyn SttEngine>)
+    });
+    engines.insert("rotor-ssm-streaming", |ctx| {
+        let ckpt = ctx
+            .model_ckpt
+            .clone()
             .unwrap_or_else(|| std::env::var("VOCALIZE_MODEL").unwrap_or_else(|_| "models/rotor.safetensors".to_string()));
         println!("Model:  rotor SSM {ckpt}");
-        if mic || stream_bench_ms.is_some() {
-            Box::new(SsmStreamingEngine::load(&ckpt)?)
-        } else {
-            Box::new(AcousticEngine::load(&ckpt)?)
-        }
+        Ok(Box::new(SsmStreamingEngine::load(&ckpt)?) as Box<dyn SttEngine>)
+    });
+    engines.insert("rotor-ssm-batch", |ctx| {
+        let ckpt = ctx
+            .model_ckpt
+            .clone()
+            .unwrap_or_else(|| std::env::var("VOCALIZE_MODEL").unwrap_or_else(|_| "models/rotor.safetensors".to_string()));
+        println!("Model:  rotor SSM {ckpt}");
+        Ok(Box::new(AcousticEngine::load(&ckpt)?) as Box<dyn SttEngine>)
+    });
+
+    let key: EngineKey = if use_whisper_rotor {
+        "whisper-rotor"
+    } else if mic || stream_bench_ms.is_some() {
+        "rotor-ssm-streaming"
+    } else {
+        "rotor-ssm-batch"
     };
+    let ctx = EngineCtx {
+        model_ckpt: model_ckpt.clone(),
+        whisper_dir: whisper_dir.clone(),
+        streaming: mic || stream_bench_ms.is_some(),
+        _phantom: std::marker::PhantomData,
+    };
+    let t_load = Instant::now();
+    let mut eng: Box<dyn SttEngine> = (engines
+        .get(key)
+        .ok_or_else(|| anyhow::anyhow!("no engine factory for key {key}"))?)(&ctx)?;
+    let _ = ctx.streaming; // kept in the ctx for future entries that branch on it
     println!(
         "Loaded model in {:.0} ms.",
         t_load.elapsed().as_secs_f32() * 1e3
