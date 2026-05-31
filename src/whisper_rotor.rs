@@ -555,57 +555,69 @@ fn softmax_attn(attn: &AttnHeads, x: &[Vec<f32>], causal: bool) -> Vec<Vec<f32>>
     let k = attn.k.apply(x);
     let v = attn.v.apply(x);
 
-    // Output buffer (concatenated heads), zero-init.
+    // Output buffer (concatenated heads), zero-init. Each row `o[ti]` is
+    // written by exactly the head slices for query position `ti` — fully
+    // disjoint across `ti`, so we can `par_iter_mut` over rows. Heads stay
+    // serial inside the row (6 of them, not worth Rayon overhead at that
+    // grain; the SIMD inner loops already saturate per-head throughput).
     let mut o = vec![vec![0.0f32; d]; t];
 
-    // Per-head scaled-dot-product. T=1500 max for tiny.en encoder, ≤448 for decoder;
-    // T² fits easily in stack-allocated scratch but we keep heap to avoid surprises.
-    let mut scores = vec![0.0f32; t];
-    for h in 0..n_heads {
-        let off = h * head_dim;
-        for ti in 0..t {
-            let qi = &q[ti][off..off + head_dim];
-            let mut max_score = f32::NEG_INFINITY;
-            // Compute raw scores QK^T scaled, applying causal mask if requested.
-            // SIMD dot product per head_dim (=64) — exactly 8 AVX2 lanes × 8 FMAs.
-            let causal_end = if causal { ti + 1 } else { t };
-            for ks in 0..t {
-                if causal && ks >= causal_end {
-                    scores[ks] = f32::NEG_INFINITY;
-                    continue;
+    use rayon::prelude::*;
+    o.par_iter_mut()
+        .enumerate()
+        .for_each_init(
+            // One score scratch buffer per worker, reused across this thread's
+            // share of `ti` values — avoids 1500 `vec![…; t]` allocs in the
+            // hot loop.
+            || vec![0.0f32; t],
+            |scores, (ti, o_row)| {
+                for h in 0..n_heads {
+                    let off = h * head_dim;
+                    let qi = &q[ti][off..off + head_dim];
+                    let mut max_score = f32::NEG_INFINITY;
+                    // Raw scores QK^T·scale, causal mask honoured if requested.
+                    // SIMD dot product per head_dim (=64) — exactly 8 AVX2
+                    // lanes × 8 FMAs each iteration.
+                    let causal_end = if causal { ti + 1 } else { t };
+                    for ks in 0..t {
+                        if causal && ks >= causal_end {
+                            scores[ks] = f32::NEG_INFINITY;
+                            continue;
+                        }
+                        let ks_vec = &k[ks][off..off + head_dim];
+                        let s = dot_f32(qi, ks_vec, head_dim) * scale;
+                        scores[ks] = s;
+                        if s > max_score {
+                            max_score = s;
+                        }
+                    }
+                    // Stable softmax: subtract max, exp, normalise.
+                    let mut sum = 0.0f32;
+                    for sk in scores.iter_mut() {
+                        if sk.is_finite() {
+                            *sk = (*sk - max_score).exp();
+                            sum += *sk;
+                        } else {
+                            *sk = 0.0;
+                        }
+                    }
+                    let inv = if sum > 0.0 { 1.0 / sum } else { 0.0 };
+                    // Weighted-sum of V_h via axpy — same 8-lane AVX2+FMA pattern.
+                    let o_ti = &mut o_row[off..off + head_dim];
+                    for ks in 0..t {
+                        let w = scores[ks] * inv;
+                        if w == 0.0 {
+                            continue;
+                        }
+                        let v_ks = &v[ks][off..off + head_dim];
+                        axpy_f32(w, v_ks, o_ti, head_dim);
+                    }
                 }
-                let ks_vec = &k[ks][off..off + head_dim];
-                let s = dot_f32(qi, ks_vec, head_dim) * scale;
-                scores[ks] = s;
-                if s > max_score {
-                    max_score = s;
-                }
-            }
-            // Stable softmax: subtract max, exp, normalise.
-            let mut sum = 0.0f32;
-            for sk in scores.iter_mut() {
-                if sk.is_finite() {
-                    *sk = (*sk - max_score).exp();
-                    sum += *sk;
-                } else {
-                    *sk = 0.0;
-                }
-            }
-            let inv = if sum > 0.0 { 1.0 / sum } else { 0.0 };
-            // weighted-sum of V_h via axpy — same 8-lane AVX2+FMA pattern.
-            let o_ti = &mut o[ti][off..off + head_dim];
-            for ks in 0..t {
-                let w = scores[ks] * inv;
-                if w == 0.0 {
-                    continue;
-                }
-                let v_ks = &v[ks][off..off + head_dim];
-                axpy_f32(w, v_ks, o_ti, head_dim);
-            }
-        }
-    }
+            },
+        );
 
-    // Output projection W_O (INT8 fast path).
+    // Output projection W_O (INT8 fast path).  Already internally Rayon-paralleled
+    // across frames via `Affine::apply`.
     attn.o.apply(&o)
 }
 
