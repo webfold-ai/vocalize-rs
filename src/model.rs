@@ -89,12 +89,31 @@ impl Affine {
             out_dim,
         }
     }
+    /// One frame: `out[o] = b[o] + Σ_i x[i] * W[o,i]`. SIMD'd via `wide::f32x8`
+    /// (8 lanes, AVX2/FMA on x86_64, NEON on aarch64), with a scalar tail for the
+    /// last `in_dim mod 8` elements. Profile (CPU, JFK 11s, d=192 6-layer rotor):
+    /// `model.forward` is 99.8% of inference; this loop dominates inside it.
     fn frame(&self, x: &[f32], out: &mut [f32]) {
+        use wide::f32x8;
+        let n = self.in_dim;
+        let n8 = n & !7; // floor to multiple of 8
         for o in 0..self.out_dim {
-            let row = &self.w[o * self.in_dim..(o + 1) * self.in_dim];
-            let mut acc = self.b[o];
-            for i in 0..self.in_dim {
-                acc = x[i].mul_add(row[i], acc); // FMA
+            let row = &self.w[o * n..o * n + n];
+            let mut acc_v = f32x8::ZERO;
+            let mut i = 0;
+            while i < n8 {
+                // SAFETY: i + 8 ≤ n8 ≤ n by loop bound; both slices have length n.
+                let xa: [f32; 8] = x[i..i + 8].try_into().unwrap();
+                let wa: [f32; 8] = row[i..i + 8].try_into().unwrap();
+                let xv = f32x8::new(xa);
+                let wv = f32x8::new(wa);
+                acc_v = xv.mul_add(wv, acc_v); // acc += xv * wv
+                i += 8;
+            }
+            let mut acc = acc_v.reduce_add() + self.b[o];
+            while i < n {
+                acc = x[i].mul_add(row[i], acc);
+                i += 1;
             }
             out[o] = acc;
         }
