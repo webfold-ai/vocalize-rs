@@ -118,8 +118,14 @@ impl Affine {
             out[o] = acc;
         }
     }
+    /// Per-frame matmul, batch-parallel across the T input frames via Rayon.
+    /// Frames are independent here (the only frame-coupled op in the network is
+    /// the mixer's scan, which lives outside `Affine`); the SIMD'd inner loop
+    /// is small enough that Rayon's adaptive splitting will batch frames into
+    /// thread-local chunks rather than spawn-per-frame.
     fn apply(&self, seq: &[Vec<f32>]) -> Vec<Vec<f32>> {
-        seq.iter()
+        use rayon::prelude::*;
+        seq.par_iter()
             .map(|x| {
                 let mut o = vec![0.0f32; self.out_dim];
                 self.frame(x, &mut o);
