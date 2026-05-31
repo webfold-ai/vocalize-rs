@@ -88,6 +88,7 @@ TOOLS=(
     faster-whisper
     whisperx
     insanely-fast-whisper
+    parakeet
     super-stt
     openwhispr
 )
