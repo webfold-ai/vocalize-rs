@@ -17,13 +17,14 @@ fn main() -> anyhow::Result<()> {
     let arg_val = |k: &str| args.windows(2).find(|w| w[0] == k).map(|w| w[1].clone());
     let model_ckpt = arg_val("--model"); // trained custom-SSM safetensors checkpoint
     let mic = args.iter().any(|a| a == "--mic");
+    let stream_bench_ms: Option<usize> = arg_val("--stream-bench").and_then(|s| s.parse().ok());
 
     // Positional audio path = first arg that isn't a flag or a flag's value.
     let mut wav = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
-            "--model" => i += 2,
+            "--model" | "--stream-bench" => i += 2,
             a if a.starts_with("--") => i += 1,
             a => {
                 wav = Some(a.to_string());
@@ -38,7 +39,7 @@ fn main() -> anyhow::Result<()> {
     let ckpt = model_ckpt
         .unwrap_or_else(|| std::env::var("VOCALIZE_MODEL").unwrap_or_else(|_| "models/rotor.safetensors".to_string()));
     println!("Model:  rotor SSM {ckpt}");
-    let mut eng: Box<dyn SttEngine> = if mic {
+    let mut eng: Box<dyn SttEngine> = if mic || stream_bench_ms.is_some() {
         Box::new(SsmStreamingEngine::load(&ckpt)?)
     } else {
         Box::new(AcousticEngine::load(&ckpt)?)
@@ -48,11 +49,68 @@ fn main() -> anyhow::Result<()> {
         t_load.elapsed().as_secs_f32() * 1e3
     );
 
-    if mic {
+    if let Some(chunk_ms) = stream_bench_ms {
+        run_stream_bench(eng.as_mut(), wav.as_deref().unwrap_or("samples/jfk.wav"), chunk_ms)
+    } else if mic {
         run_mic(eng.as_mut())
     } else {
         run_file(eng.as_mut(), wav.as_deref().unwrap_or("samples/jfk.wav"))
     }
+}
+
+/// Stream the file through `SsmStreamingEngine` in fixed-size chunks and report
+/// the per-chunk latency distribution — the actual dictation latency metric.
+/// p50 / p95 / p99 over all chunks; "warm-up" excludes the first 5 chunks where
+/// the network state and CPU caches are settling.
+fn run_stream_bench(eng: &mut dyn SttEngine, path: &str, chunk_ms: usize) -> anyhow::Result<()> {
+    println!("Audio:  {path}");
+    let signal = audio::read_audio_16k_mono(path)?;
+    let secs = signal.len() as f32 / 16_000.0;
+    let chunk_samples = (chunk_ms * 16_000) / 1_000;
+    let n_chunks = signal.len().div_ceil(chunk_samples);
+    println!(
+        "Stream: {:.2}s of audio, chunk = {chunk_ms} ms ({chunk_samples} samples), {n_chunks} chunks @ 16 kHz mono\n",
+        secs
+    );
+
+    let mut per_chunk_us: Vec<u128> = Vec::with_capacity(n_chunks);
+    let t_total = Instant::now();
+    for chunk in signal.chunks(chunk_samples) {
+        let t = Instant::now();
+        let _ = eng.push_audio(chunk);
+        per_chunk_us.push(t.elapsed().as_micros());
+    }
+    let transcript = eng.finalize();
+    let dt = t_total.elapsed();
+
+    // Drop the first 5 chunks as warm-up (caches + JIT).
+    let warm = per_chunk_us.iter().skip(5).copied().collect::<Vec<_>>();
+    let mut sorted = warm.clone();
+    sorted.sort_unstable();
+    let p = |q: f32| sorted.get((sorted.len() as f32 * q) as usize).copied().unwrap_or(0);
+    let avg = if !warm.is_empty() { warm.iter().sum::<u128>() / warm.len() as u128 } else { 0 };
+
+    println!(
+        "Per-chunk latency  (excluding 5-chunk warm-up):  avg {:.1} ms · p50 {:.1} · p95 {:.1} · p99 {:.1} · max {:.1} (over {} chunks)",
+        avg as f64 / 1000.0,
+        p(0.50) as f64 / 1000.0,
+        p(0.95) as f64 / 1000.0,
+        p(0.99) as f64 / 1000.0,
+        *sorted.last().unwrap_or(&0) as f64 / 1000.0,
+        warm.len(),
+    );
+    println!(
+        "User-perceived dictation latency  =  chunk ({chunk_ms} ms) + processing (p95) ≈ {} ms",
+        chunk_ms + (p(0.95) as f64 / 1000.0) as usize
+    );
+    println!(
+        "Throughput equivalent  =  {:.1}× realtime ({:.0} ms wall for {:.2}s audio)",
+        secs / dt.as_secs_f32(),
+        dt.as_secs_f32() * 1e3,
+        secs
+    );
+    println!("\nTranscript:\n  {transcript:?}");
+    Ok(())
 }
 
 /// Transcribe an audio file and report latency / realtime factor. With
