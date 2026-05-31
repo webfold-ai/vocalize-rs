@@ -42,3 +42,7 @@ pub mod whisper_ggml;
 /// Q4_0 block quantisation (4 bits per value, per-32-block f16 scale) + the
 /// AVX2 direct-consume matmul kernel. The beat-whisper.cpp lever.
 pub mod q4_0;
+
+/// AVX-VNNI INT8×INT8 matmul (`VPDPBUSD`) with per-frame activation quant.
+/// Whisper.cpp's hidden edge on Alder Lake+.
+pub mod vnni;

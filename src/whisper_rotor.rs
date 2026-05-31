@@ -23,16 +23,23 @@
 
 use crate::model::{Affine, Normalize};
 use crate::q4_0::AffineQ4_0;
+use crate::vnni::AffineVnni;
 use anyhow::{anyhow, Context, Result};
 use safetensors::SafeTensors;
 
-/// Storage choice for the rotor's linear layers — INT8 per-row (our existing
-/// hot path) OR Q4_0 packed (whisper.cpp-style block quant with f16 scale per
-/// 32 values, half the memory bandwidth). Single point of dispatch so the
-/// forward pass doesn't fan out per-storage.
+/// Storage + matmul variant for the rotor's linear layers.
+///   * **Int8**       — current production: i8 weights × f32 activations,
+///                      AVX2 + FMA on f32 inputs.
+///   * **Q4_0**       — block-quant of weights (4 b/value + per-32-block f16
+///                      scale).  Parity with Int8 on tiny.en (compute-bound).
+///   * **Vnni**       — i8 weights × i8 activations via AVX-VNNI `VPDPBUSD`.
+///                      Whisper.cpp's hidden edge on Alder Lake+.  Per-frame
+///                      activation quantisation amortised against the matmul
+///                      savings.
 pub enum LinAffine {
     Int8(Affine),
     Q4_0(AffineQ4_0),
+    Vnni(AffineVnni),
 }
 
 impl LinAffine {
@@ -42,6 +49,7 @@ impl LinAffine {
         match self {
             Self::Int8(a) => a.apply(seq),
             Self::Q4_0(a) => a.apply(seq),
+            Self::Vnni(a) => a.apply(seq),
         }
     }
 
@@ -50,6 +58,7 @@ impl LinAffine {
         match self {
             Self::Int8(a) => a.out_dim,
             Self::Q4_0(a) => a.out_dim,
+            Self::Vnni(a) => a.out_dim,
         }
     }
 }
@@ -1623,6 +1632,44 @@ fn mlp_row(mlp: &Mlp, x: &[f32]) -> Vec<f32> {
 }
 
 impl WhisperRotor {
+    /// **Re-encode every Q/K/V/O + fc1/fc2 linear into AVX-VNNI form** in
+    /// place. Weights stay i8 (just reinterpreted as `u8 = i8 + 128` for
+    /// VPDPBUSD).  Per-frame activation quantisation kicks in at inference;
+    /// the matmul inner loop drops to ~1 instruction per 32 lanes vs our
+    /// AVX2 path's 4 instructions per 8 lanes (16× theoretical throughput).
+    ///
+    /// Idempotent: already-VNNI layers stay put.
+    pub fn use_vnni(&mut self) {
+        fn re(l: &mut LinAffine) {
+            let owned = std::mem::replace(l, LinAffine::Int8(Affine::from_fp32(&[], vec![], 0, 0)));
+            *l = match owned {
+                LinAffine::Int8(a) => LinAffine::Vnni(AffineVnni::from_affine(&a)),
+                LinAffine::Q4_0(a) => LinAffine::Q4_0(a),
+                LinAffine::Vnni(a) => LinAffine::Vnni(a),
+            };
+        }
+        for layer in self.enc_layers.iter_mut() {
+            re(&mut layer.self_attn.q);
+            re(&mut layer.self_attn.k);
+            re(&mut layer.self_attn.v);
+            re(&mut layer.self_attn.o);
+            re(&mut layer.mlp.fc1);
+            re(&mut layer.mlp.fc2);
+        }
+        for layer in self.dec_layers.iter_mut() {
+            re(&mut layer.self_attn.q);
+            re(&mut layer.self_attn.k);
+            re(&mut layer.self_attn.v);
+            re(&mut layer.self_attn.o);
+            re(&mut layer.encoder_attn.q);
+            re(&mut layer.encoder_attn.k);
+            re(&mut layer.encoder_attn.v);
+            re(&mut layer.encoder_attn.o);
+            re(&mut layer.mlp.fc1);
+            re(&mut layer.mlp.fc2);
+        }
+    }
+
     /// **Re-quantise every Q/K/V/O + fc1/fc2 linear from INT8 to Q4_0** in
     /// place. The conv stems, embeddings, and LayerNorms stay untouched
     /// (their dims aren't 32-multiple or they're already f32). After this
@@ -1651,6 +1698,18 @@ impl WhisperRotor {
                     LinAffine::Q4_0(AffineQ4_0::from_fp32(&w_fp32, a.b, a.in_dim, a.out_dim))
                 }
                 LinAffine::Q4_0(a) => LinAffine::Q4_0(a),
+                // VNNI → re-dequant to f32 then Q4_0 (lossy but uncommon path).
+                LinAffine::Vnni(a) => {
+                    let mut w_fp32 = vec![0.0f32; a.in_dim * a.out_dim];
+                    for o in 0..a.out_dim {
+                        let row = &a.w_u8[o * a.in_dim..(o + 1) * a.in_dim];
+                        let s = a.w_scale[o];
+                        for (i, &q) in row.iter().enumerate() {
+                            w_fp32[o * a.in_dim + i] = (q as i16 - 128) as f32 * s;
+                        }
+                    }
+                    LinAffine::Q4_0(AffineQ4_0::from_fp32(&w_fp32, a.b, a.in_dim, a.out_dim))
+                }
             };
         }
         for layer in self.enc_layers.iter_mut() {

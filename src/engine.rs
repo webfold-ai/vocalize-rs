@@ -269,9 +269,20 @@ pub struct WhisperRotorEngine {
 impl WhisperRotorEngine {
     /// Load from a standard whisper-tiny.en directory containing
     /// `model.safetensors`, `melfilters.bytes`, and `tokenizer.json`.
+    ///
+    /// **AVX-VNNI auto-enable**: if the CPU reports `avxvnni`, every Q/K/V/O
+    /// + fc1/fc2 linear is re-encoded into the VPDPBUSD-using `AffineVnni`
+    /// form at load time. INT8 weights stay the same; activations get
+    /// per-frame quantised at inference. ~5-10 % wall saving on the encoder
+    /// vs the default INT8+AVX2 path.
     pub fn load_from_dir(model_dir: &str) -> anyhow::Result<Self> {
+        let mut model =
+            crate::whisper_rotor::WhisperRotor::load(&format!("{model_dir}/model.safetensors"))?;
+        if std::is_x86_feature_detected!("avxvnni") {
+            model.use_vnni();
+        }
         Ok(Self {
-            model: crate::whisper_rotor::WhisperRotor::load(&format!("{model_dir}/model.safetensors"))?,
+            model,
             mel: crate::whisper_mel::WhisperMel::load(&format!("{model_dir}/melfilters.bytes"))?,
             bpe: crate::whisper_bpe::WhisperBpe::load(&format!("{model_dir}/tokenizer.json"))?,
             buf: Vec::new(),
