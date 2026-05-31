@@ -2058,6 +2058,13 @@ fn conv2d_depthwise(
 }
 
 /// Pointwise 1×1 2D conv: weight shape [C_out, C_in, 1, 1].
+///
+/// We tried two SIMD reorganisations and both regressed (the transpose was
+/// cache-hostile on writes; the F-axis axpy reorganization had 256× more
+/// stores than the scalar version's accumulator pattern). The original
+/// scalar inner accumulator with Rayon-parallel c_out turns out to be
+/// reasonably auto-vectorised by rustc on AVX2 hardware; the strided x
+/// access fits in L3 at the 110m's shape (~5.6 MB per layer).
 fn conv2d_pointwise(
     x: &[f32], c_in: usize, t: usize, f: usize,
     w: &[f32], b: &[f32],
