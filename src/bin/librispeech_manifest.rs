@@ -5,7 +5,7 @@
 //! `<speaker>-<chapter>.trans.txt` per chapter, whose lines are `<id> TRANSCRIPT`
 //! (uppercase, apostrophes, no other punctuation). This walks the tree and emits our
 //! 2-column `manifest.tsv` (`<flac path>\t<transcript>`); `bin/train --manifest` reads
-//! it directly (flac decodes via symphonia; transcripts normalize to the CTC vocab).
+//! it directly (flac decodes via transcode; transcripts normalize to the CTC vocab).
 //!
 //!   cargo run --release --bin librispeech_manifest -- \
 //!       --root data/LibriSpeech/dev-clean \

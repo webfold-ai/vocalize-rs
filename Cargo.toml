@@ -9,11 +9,13 @@ default-run = "vocalize"
 realfft = "3"
 hound = "3.5"
 anyhow = "1"
-# Pure-Rust multi-format audio decode (flac/mp3/ogg/wav/m4a) so a training corpus
-# loads via --manifest without conversion. No C — keeps the build pure-Rust.
-symphonia = { version = "0.5", default-features = false, features = [
-    "flac", "mp3", "wav", "pcm", "ogg", "vorbis", "isomp4", "aac", "alac",
-] }
+# Sovereign sister-crate audio decode (FLAC/MP3/AAC), zero external deps, zero C.
+# WAV stays on hound. Replaces symphonia for the production STT data path: FLAC
+# (LibriSpeech), MP3 (CommonVoice), ADTS-AAC. transcode::flac is ~2.3× faster than
+# ffmpeg on the same hardware; OGG/m4a-AAC are not supported by transcode yet —
+# those formats are rare in STT corpora, so we drop them to kill the symphonia
+# dep entirely.
+transcode = { path = "../transcode" }
 
 serde_json = "1"
 # Read trained checkpoints at inference without pulling candle into the runtime path.

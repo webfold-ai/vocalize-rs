@@ -3,7 +3,7 @@
 //! Mozilla Common Voice ships `clips/*.mp3` plus split TSVs (`train.tsv`, `dev.tsv`,
 //! `test.tsv`, `validated.tsv`) with a header row including `path` and `sentence`
 //! columns. This emits our 2-column `manifest.tsv` (`<clip path>\t<transcript>`), which
-//! `bin/train --manifest` ingests directly (mp3 decodes via symphonia; transcripts are
+//! `bin/train --manifest` ingests directly (mp3 decodes via transcode; transcripts are
 //! normalized to the CTC vocab at load).
 //!
 //!   cargo run --release --bin cv_manifest -- \

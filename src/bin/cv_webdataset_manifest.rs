@@ -4,7 +4,7 @@
 //! `<key>.json` pairs (the json has a `sentence`/`text` transcript). Extract a shard
 //! (or a range-truncated prefix) with `tar xf`, then point this at the directory: it
 //! pairs each json's transcript with its flac and writes our `manifest.tsv`, which
-//! `bin/train --manifest` ingests directly (flac → symphonia → 16 kHz; transcripts
+//! `bin/train --manifest` ingests directly (flac → transcode → 16 kHz; transcripts
 //! normalize to the CTC vocab).
 //!
 //!   cargo run --release --bin cv_webdataset_manifest -- \
