@@ -58,7 +58,7 @@ pub struct ParakeetConfig {
     pub head_dim: usize,         // 64
     pub ffn_dim: usize,          // 2048
     pub n_layers: usize,         // 17
-    pub subsample_factor: usize, // 4
+    pub subsample_factor: usize, // 8 (3 × stride-2 in both dims)
     pub conv_kernel: usize,      // 9 (depthwise)
     pub vocab_size: usize,       // 1025 (1024 SP tokens + blank)
     pub blank_id: u32,           // 1024 — last index, CTC convention
@@ -77,7 +77,7 @@ impl ParakeetConfig {
         head_dim: 64,
         ffn_dim: 2048,
         n_layers: 17,
-        subsample_factor: 4,
+        subsample_factor: 8,
         conv_kernel: 9,
         vocab_size: 1025,
         blank_id: 1024,
@@ -440,14 +440,90 @@ pub fn ctc_greedy_decode(logits: &[Vec<f32>], blank_id: u32) -> Vec<u32> {
 // ════════════════════════════════════════════════════════════════════════════
 
 impl Parakeet {
-    /// Encoder forward: mel `[T_mel, 80]` → features `[T_mel/4, d_model]`.
-    /// **TODO** — next-session work: subsampling stem + 17 × Conformer block.
-    /// The substrate (LinAffine matmul, layernorm_row, gelu_row, exp_ps,
-    /// VPDPBUSD attention scoring, Rayon-conv) is all reusable from
-    /// `whisper_rotor`; this function will wire them together for the
-    /// FastConformer block shape.
-    pub fn encode(&self, _mel: &[Vec<f32>]) -> Vec<Vec<f32>> {
-        todo!("FastConformer encoder forward — subsampling + 17 × Conformer block")
+    /// Encoder forward: mel `[T_mel, 80]` → features `[T_mel/8, d_model]`.
+    /// Subsampling stem (3× stride-2 conv) + 17 × Conformer block.
+    pub fn encode(&self, mel: &[Vec<f32>]) -> Vec<Vec<f32>> {
+        // ── 1. Subsampling: [T, 80] → [T/8, d_model] ──
+        let seq = self.forward_subsampling(mel);
+        let mut x = seq;
+
+        // ── 2. Sinusoidal positional embeddings (Transformer-XL: 2L-1 positions) ──
+        let t_seq = x.len();
+        let d_model = self.cfg.d_model;
+        let pos_emb = sinusoidal_pos_emb_xl(t_seq, d_model);
+
+        // ── 3. 17 × Conformer block ──
+        for layer in &self.layers {
+            x = self.forward_conformer_block(x, layer, &pos_emb);
+        }
+        x
+    }
+
+    fn forward_subsampling(&self, mel: &[Vec<f32>]) -> Vec<Vec<f32>> {
+        let s = &self.subsampling;
+        let t_mel = mel.len();
+        let f_mel = self.cfg.n_mels; // 80
+        // Layout: flat [C, T, F] row-major.
+        let mut x = vec![0.0f32; 1 * t_mel * f_mel];
+        for ti in 0..t_mel {
+            for fi in 0..f_mel {
+                x[ti * f_mel + fi] = mel[ti][fi];
+            }
+        }
+        // conv1: 1→256, k=3×3, stride=(2,2), pad=(1,1) → [256, T/2, 40]
+        let (mut y, mut t, mut f) =
+            conv2d_full(&x, 1, t_mel, f_mel, &s.conv1_w, &s.conv1_b, 256, 3, 3, 2, 2, 1, 1);
+        relu_inplace(&mut y);
+        // dw1: depthwise 256, k=3×3, stride=(2,2), pad=(1,1) → [256, T/4, 20]
+        let (mut y, t1, f1) =
+            conv2d_depthwise(&y, 256, t, f, &s.dw1_w, &s.dw1_b, 3, 3, 2, 2, 1, 1);
+        t = t1; f = f1;
+        // conv2: 256→256, 1×1
+        let (mut y, t2, f2) =
+            conv2d_pointwise(&y, 256, t, f, &s.conv2_w, &s.conv2_b, 256);
+        t = t2; f = f2;
+        relu_inplace(&mut y);
+        // dw2: depthwise 256, stride=(2,2), pad=(1,1)
+        let (mut y, t3, f3) =
+            conv2d_depthwise(&y, 256, t, f, &s.dw2_w, &s.dw2_b, 3, 3, 2, 2, 1, 1);
+        t = t3; f = f3;
+        // conv3: 256→256, 1×1
+        let (mut y, t4, f4) =
+            conv2d_pointwise(&y, 256, t, f, &s.conv3_w, &s.conv3_b, 256);
+        t = t4; f = f4;
+        relu_inplace(&mut y);
+        // Permute [256, T/8, F/8] → [T/8, 256·F/8] = [T/8, 2560].
+        let c = 256;
+        let mut perm: Vec<Vec<f32>> = vec![vec![0.0f32; c * f]; t];
+        for ci in 0..c {
+            for ti in 0..t {
+                for fi in 0..f {
+                    perm[ti][ci * f + fi] = y[ci * t * f + ti * f + fi];
+                }
+            }
+        }
+        // proj: 2560 → d_model
+        s.proj.apply(&perm)
+    }
+
+    fn forward_conformer_block(
+        &self,
+        mut x: Vec<Vec<f32>>,
+        layer: &ConformerLayer,
+        pos_emb: &[Vec<f32>],
+    ) -> Vec<Vec<f32>> {
+        // ffn1: x = x + 0.5 · ffn(norm(x))
+        x = add_scaled_residual(&x, &ffn_forward(&layer.ffn1, &x), 0.5);
+        // attn: x = x + relpos_attn(norm(x))
+        let attn_out = relpos_mha(&layer.attn, &x, pos_emb, self.cfg.n_heads, self.cfg.head_dim);
+        x = add_residual(&x, &attn_out);
+        // conv: x = x + conv_module(x)
+        let conv_out = conv_module_forward(&layer.conv, &x, self.cfg.conv_kernel);
+        x = add_residual(&x, &conv_out);
+        // ffn2: x = x + 0.5 · ffn(norm(x))
+        x = add_scaled_residual(&x, &ffn_forward(&layer.ffn2, &x), 0.5);
+        // final_norm
+        layer.final_norm.apply(&x)
     }
 
     /// CTC path: encoder output `[T, d_model]` → vocab logits `[T, vocab_size]`
@@ -458,6 +534,308 @@ impl Parakeet {
         let tokens = ctc_greedy_decode(&logits, self.cfg.blank_id);
         vocab.decode(&tokens)
     }
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// Encoder forward helpers
+// ════════════════════════════════════════════════════════════════════════════
+
+#[inline]
+fn silu_scalar(x: f32) -> f32 {
+    x / (1.0 + (-x).exp())
+}
+
+fn relu_inplace(x: &mut [f32]) {
+    for v in x.iter_mut() {
+        if *v < 0.0 {
+            *v = 0.0;
+        }
+    }
+}
+
+fn add_residual(a: &[Vec<f32>], b: &[Vec<f32>]) -> Vec<Vec<f32>> {
+    a.iter()
+        .zip(b)
+        .map(|(ar, br)| ar.iter().zip(br).map(|(x, y)| x + y).collect())
+        .collect()
+}
+
+fn add_scaled_residual(a: &[Vec<f32>], b: &[Vec<f32>], scale: f32) -> Vec<Vec<f32>> {
+    a.iter()
+        .zip(b)
+        .map(|(ar, br)| ar.iter().zip(br).map(|(x, y)| x + scale * y).collect())
+        .collect()
+}
+
+/// Macaron half-FF: norm → fc1 → SiLU → fc2.  Returns the residual contribution
+/// (caller adds 0.5 · result to the input).
+fn ffn_forward(b: &FfnBlock, x: &[Vec<f32>]) -> Vec<Vec<f32>> {
+    let h = b.norm.apply(x);
+    let mut h = b.fc1.apply(&h);
+    for row in h.iter_mut() {
+        for v in row.iter_mut() {
+            *v = silu_scalar(*v);
+        }
+    }
+    b.fc2.apply(&h)
+}
+
+/// Conformer convolution module: norm → pointwise1 (GLU) → depthwise → BN
+/// → SiLU → pointwise2.  Returns the residual contribution.
+fn conv_module_forward(c: &ConvBlock, x: &[Vec<f32>], kernel: usize) -> Vec<Vec<f32>> {
+    let t = x.len();
+    let d = c.bn_w.len();
+    let h = c.norm.apply(x);
+    // pointwise1: d → 2d, then GLU split: out = a * sigmoid(b)
+    let h = c.pointwise1.apply(&h); // [t, 2d]
+    let mut g = vec![vec![0.0f32; d]; t];
+    for ti in 0..t {
+        for di in 0..d {
+            let a = h[ti][di];
+            let bv = h[ti][d + di];
+            g[ti][di] = a / (1.0 + (-bv).exp()) * 1.0; // a * sigmoid(b)
+            g[ti][di] = a * (1.0 / (1.0 + (-bv).exp()));
+        }
+    }
+    // depthwise conv 1D over time with kernel=9 pad=4 stride=1
+    // Layout: g[t][d] → conv each channel independently along t.
+    let pad = kernel / 2; // 4
+    let mut conv_out = vec![vec![0.0f32; d]; t];
+    for to in 0..t {
+        for di in 0..d {
+            let mut acc = c.depthwise_b[di];
+            for k in 0..kernel {
+                let ti = to as isize + k as isize - pad as isize;
+                if ti < 0 || ti as usize >= t {
+                    continue;
+                }
+                acc += c.depthwise_w[di * kernel + k] * g[ti as usize][di];
+            }
+            conv_out[to][di] = acc;
+        }
+    }
+    // BatchNorm (inference) + SiLU per element.  BN: (x - mean) / sqrt(var + eps) * γ + β
+    let bn_eps = 1e-5f32;
+    for ti in 0..t {
+        for di in 0..d {
+            let mean = c.bn_running_mean[di];
+            let var = c.bn_running_var[di];
+            let normed = (conv_out[ti][di] - mean) / (var + bn_eps).sqrt();
+            let scaled = normed * c.bn_w[di] + c.bn_b[di];
+            conv_out[ti][di] = silu_scalar(scaled);
+        }
+    }
+    // pointwise2: d → d
+    c.pointwise2.apply(&conv_out)
+}
+
+/// Transformer-XL relative-position MHA forward.
+/// Produces `Q + pos_bias_u` content-attention `Q·K^T` plus `Q + pos_bias_v`
+/// positional-attention `Q·P^T` (with relative-shift to align), softmax over
+/// the sum, weighted V, output projection.
+fn relpos_mha(
+    attn: &AttnBlock,
+    x: &[Vec<f32>],
+    pos_emb: &[Vec<f32>],
+    n_heads: usize,
+    head_dim: usize,
+) -> Vec<Vec<f32>> {
+    let t = x.len();
+    let d = n_heads * head_dim;
+    let scale = (head_dim as f32).sqrt().recip();
+
+    let xn = attn.norm.apply(x);
+    let q_all = attn.q.apply(&xn);
+    let k_all = attn.k.apply(&xn);
+    let v_all = attn.v.apply(&xn);
+    // pos_proj: pos_emb [2L-1, d] → [2L-1, d]
+    let p_all = attn.pos_proj.apply(pos_emb);
+    let pos_len = p_all.len();
+
+    let mut out = vec![vec![0.0f32; d]; t];
+    let mut scores = vec![0.0f32; t];
+    let mut pos_scores = vec![0.0f32; pos_len];
+    for h in 0..n_heads {
+        let off = h * head_dim;
+        let u = &attn.pos_bias_u[h * head_dim..(h + 1) * head_dim];
+        let v_bias = &attn.pos_bias_v[h * head_dim..(h + 1) * head_dim];
+        for ti in 0..t {
+            let qi = &q_all[ti][off..off + head_dim];
+            // q + u, q + v
+            let mut q_u = [0.0f32; 64];
+            let mut q_v = [0.0f32; 64];
+            for j in 0..head_dim {
+                q_u[j] = qi[j] + u[j];
+                q_v[j] = qi[j] + v_bias[j];
+            }
+            // AC: (q + u) · k_s for all s
+            let mut max_s = f32::NEG_INFINITY;
+            for ks in 0..t {
+                let kv = &k_all[ks][off..off + head_dim];
+                let mut s = 0.0f32;
+                for j in 0..head_dim {
+                    s += q_u[j] * kv[j];
+                }
+                scores[ks] = s * scale;
+            }
+            // BD: (q + v) · p_r for all r
+            for r in 0..pos_len {
+                let pr = &p_all[r][off..off + head_dim];
+                let mut s = 0.0f32;
+                for j in 0..head_dim {
+                    s += q_v[j] * pr[j];
+                }
+                pos_scores[r] = s * scale;
+            }
+            // Add BD to AC with relative shift:
+            //   pos_emb is laid out for relative offsets [-(T-1), …, +(T-1)],
+            //   length pos_len = 2T-1. For query position ti, the relative
+            //   offset to key position ks is (ks - ti), index = ks - ti + (T - 1).
+            let offset = (t as isize - 1) - ti as isize;
+            for ks in 0..t {
+                let r = (ks as isize + offset) as usize;
+                let r = r.min(pos_len - 1);
+                scores[ks] += pos_scores[r];
+                if scores[ks] > max_s {
+                    max_s = scores[ks];
+                }
+            }
+            // Stable softmax
+            let mut sum = 0.0f32;
+            for sk in scores.iter_mut() {
+                *sk = (*sk - max_s).exp();
+                sum += *sk;
+            }
+            let inv = if sum > 0.0 { 1.0 / sum } else { 0.0 };
+            let o_ti = &mut out[ti][off..off + head_dim];
+            for ks in 0..t {
+                let w = scores[ks] * inv;
+                let vv = &v_all[ks][off..off + head_dim];
+                for j in 0..head_dim {
+                    o_ti[j] += w * vv[j];
+                }
+            }
+        }
+    }
+    // Output projection.
+    attn.o.apply(&out)
+}
+
+/// Sinusoidal positional embeddings for Transformer-XL: length 2T-1, d_model.
+/// Index r corresponds to relative offset (T - 1 - r) — i.e. r=0 is +(T-1),
+/// r=T-1 is 0, r=2T-2 is -(T-1). Matches NeMo's `RelPositionalEncoding`.
+fn sinusoidal_pos_emb_xl(t_seq: usize, d_model: usize) -> Vec<Vec<f32>> {
+    let pos_len = 2 * t_seq - 1;
+    let mut out = vec![vec![0.0f32; d_model]; pos_len];
+    for r in 0..pos_len {
+        let rel_pos = (t_seq as isize - 1 - r as isize) as f32;
+        for di in 0..(d_model / 2) {
+            let denom = 10000f32.powf(2.0 * di as f32 / d_model as f32);
+            let angle = rel_pos / denom;
+            out[r][2 * di] = angle.sin();
+            out[r][2 * di + 1] = angle.cos();
+        }
+    }
+    out
+}
+
+// ────────────────────────── 2D convolution helpers ──────────────────────────
+
+/// Full 2D conv with channels-first row-major: x[c_in*T*F + t*F + f].
+/// Weight: w[c_out * c_in * k_t * k_f]. Bias: b[c_out].
+fn conv2d_full(
+    x: &[f32], c_in: usize, t: usize, f: usize,
+    w: &[f32], b: &[f32],
+    c_out: usize, k_t: usize, k_f: usize,
+    s_t: usize, s_f: usize, p_t: usize, p_f: usize,
+) -> (Vec<f32>, usize, usize) {
+    use rayon::prelude::*;
+    let t_out = (t + 2 * p_t).saturating_sub(k_t) / s_t + 1;
+    let f_out = (f + 2 * p_f).saturating_sub(k_f) / s_f + 1;
+    let mut y = vec![0.0f32; c_out * t_out * f_out];
+    y.par_chunks_mut(t_out * f_out).enumerate().for_each(|(co, plane)| {
+        for to in 0..t_out {
+            for fo in 0..f_out {
+                let mut acc = b[co];
+                for ci in 0..c_in {
+                    let w_off = ((co * c_in + ci) * k_t) * k_f;
+                    for kt in 0..k_t {
+                        let ti = to * s_t + kt;
+                        if ti < p_t { continue; }
+                        let ti = ti - p_t;
+                        if ti >= t { continue; }
+                        for kf in 0..k_f {
+                            let fi = fo * s_f + kf;
+                            if fi < p_f { continue; }
+                            let fi = fi - p_f;
+                            if fi >= f { continue; }
+                            acc += w[w_off + kt * k_f + kf] * x[ci * t * f + ti * f + fi];
+                        }
+                    }
+                }
+                plane[to * f_out + fo] = acc;
+            }
+        }
+    });
+    (y, t_out, f_out)
+}
+
+/// Depthwise 2D conv: one filter per channel. Weight shape [C, 1, k_t, k_f].
+fn conv2d_depthwise(
+    x: &[f32], c: usize, t: usize, f: usize,
+    w: &[f32], b: &[f32],
+    k_t: usize, k_f: usize,
+    s_t: usize, s_f: usize, p_t: usize, p_f: usize,
+) -> (Vec<f32>, usize, usize) {
+    use rayon::prelude::*;
+    let t_out = (t + 2 * p_t).saturating_sub(k_t) / s_t + 1;
+    let f_out = (f + 2 * p_f).saturating_sub(k_f) / s_f + 1;
+    let mut y = vec![0.0f32; c * t_out * f_out];
+    y.par_chunks_mut(t_out * f_out).enumerate().for_each(|(ci, plane)| {
+        let w_off = ci * k_t * k_f;
+        for to in 0..t_out {
+            for fo in 0..f_out {
+                let mut acc = b[ci];
+                for kt in 0..k_t {
+                    let ti = to * s_t + kt;
+                    if ti < p_t { continue; }
+                    let ti = ti - p_t;
+                    if ti >= t { continue; }
+                    for kf in 0..k_f {
+                        let fi = fo * s_f + kf;
+                        if fi < p_f { continue; }
+                        let fi = fi - p_f;
+                        if fi >= f { continue; }
+                        acc += w[w_off + kt * k_f + kf] * x[ci * t * f + ti * f + fi];
+                    }
+                }
+                plane[to * f_out + fo] = acc;
+            }
+        }
+    });
+    (y, t_out, f_out)
+}
+
+/// Pointwise 1×1 2D conv: weight shape [C_out, C_in, 1, 1].
+fn conv2d_pointwise(
+    x: &[f32], c_in: usize, t: usize, f: usize,
+    w: &[f32], b: &[f32],
+    c_out: usize,
+) -> (Vec<f32>, usize, usize) {
+    use rayon::prelude::*;
+    let mut y = vec![0.0f32; c_out * t * f];
+    y.par_chunks_mut(t * f).enumerate().for_each(|(co, plane)| {
+        for to in 0..t {
+            for fo in 0..f {
+                let mut acc = b[co];
+                for ci in 0..c_in {
+                    acc += w[co * c_in + ci] * x[ci * t * f + to * f + fo];
+                }
+                plane[to * f + fo] = acc;
+            }
+        }
+    });
+    (y, t, f)
 }
 
 #[cfg(test)]
