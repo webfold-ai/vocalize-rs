@@ -7,6 +7,15 @@
 buffer, `finalize` runs the full FastConformer encoder + TDT (or CTC)
 decoder on the accumulated buffer.
 
+The **cache-aware encoder substrate** lives behind
+`Parakeet::encode_chunked_post_sub` (commit `b29c5e6`) and is
+mechanically verified — single-chunk cached output is bit-identical to
+batch (`bin/parakeet_streaming_verify`). Frame-incremental streaming
+through a streaming-trained NeMo model would slot in via this substrate;
+on the 110m / 600m offline-trained weights, causal chunked attention
+produces a quality regression (as expected for chunked attention on a
+full-attention-trained model).
+
 This satisfies the streaming interface — `vocalize --mic --parakeet` and
 `vocalize --stream-bench --parakeet` both work — but it is
 **utterance-at-a-time, not frame-incremental**. Partial transcripts do
@@ -70,12 +79,17 @@ return x, updated_caches
 ```
 
 The reference C++ implementation is
-`benches/tools/parakeet.cpp/src/models/streaming_encoder.cpp`. Porting
-it is the next streaming milestone — estimated ~500 LOC of carefully-
-tested Rust, with the mechanical correctness verified against the
-non-streaming 110m by running cached forward with infinite left context
-(`att_context_left = ∞`) and asserting bit-identical output to
-`Parakeet::encode`.
+`benches/tools/parakeet.cpp/src/models/streaming_encoder.cpp`. The
+Conformer-block portion of this is now ported (commit `b29c5e6`,
+~500 LOC); the streaming-subsampling portion (mel carryover for chunk
+boundaries) and the engine-level wiring (`ParakeetStreamingEngine` with
+state-carrying TDT decode) remain.
+
+Mechanical correctness of the Conformer-block port is verified by
+`bin/parakeet_streaming_verify` — feeding the whole utterance through
+`encode_chunked_post_sub` with `att_context_left = usize::MAX` and
+`att_context_right = usize::MAX` produces output bit-identical
+(`max |Δ| = 0.00e0`) to the batch `Parakeet::encode` path.
 
 Once cached encoder lands:
 - `ParakeetEngine::push_audio` runs `encode_cached(chunk, &mut cache)`
