@@ -38,3 +38,7 @@ pub mod whisper_bpe;
 /// whisper.cpp's GGML model-file loader. Translates pre-quantised weights
 /// (F16 / Q8_0) into our `WhisperRotor` slots.
 pub mod whisper_ggml;
+
+/// Q4_0 block quantisation (4 bits per value, per-32-block f16 scale) + the
+/// AVX2 direct-consume matmul kernel. The beat-whisper.cpp lever.
+pub mod q4_0;

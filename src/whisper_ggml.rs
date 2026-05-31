@@ -53,7 +53,7 @@
 //! provides (the GGML parser + name map) is reused there.
 
 use crate::whisper_rotor::{
-    AttnHeads, Conv1d, DecoderLayer, EncoderLayer, Mlp, WhisperConfig, WhisperRotor,
+    AttnHeads, Conv1d, DecoderLayer, EncoderLayer, LinAffine, Mlp, WhisperConfig, WhisperRotor,
 };
 use crate::model::{Affine, Normalize};
 use anyhow::{anyhow, bail, Context, Result};
@@ -481,14 +481,14 @@ fn build_affine(
     in_dim: usize,
     out_dim: usize,
     has_bias: bool,
-) -> Result<Affine> {
+) -> Result<LinAffine> {
     let w = pull_flat(store, shapes, &format!("{prefix}.weight"), &[out_dim, in_dim])?;
     let b = if has_bias {
         pull_flat(store, shapes, &format!("{prefix}.bias"), &[out_dim])?
     } else {
         vec![0.0; out_dim]
     };
-    Ok(Affine::from_fp32(&w, b, in_dim, out_dim))
+    Ok(LinAffine::Int8(Affine::from_fp32(&w, b, in_dim, out_dim)))
 }
 
 fn build_attn(

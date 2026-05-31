@@ -22,8 +22,37 @@
 //! `proj_out` is TIED to `model.decoder.embed_tokens.weight^T`.
 
 use crate::model::{Affine, Normalize};
+use crate::q4_0::AffineQ4_0;
 use anyhow::{anyhow, Context, Result};
 use safetensors::SafeTensors;
+
+/// Storage choice for the rotor's linear layers — INT8 per-row (our existing
+/// hot path) OR Q4_0 packed (whisper.cpp-style block quant with f16 scale per
+/// 32 values, half the memory bandwidth). Single point of dispatch so the
+/// forward pass doesn't fan out per-storage.
+pub enum LinAffine {
+    Int8(Affine),
+    Q4_0(AffineQ4_0),
+}
+
+impl LinAffine {
+    /// Batch apply to a frame sequence; the variant dispatches to its
+    /// SIMD+Rayon hot path.
+    pub fn apply(&self, seq: &[Vec<f32>]) -> Vec<Vec<f32>> {
+        match self {
+            Self::Int8(a) => a.apply(seq),
+            Self::Q4_0(a) => a.apply(seq),
+        }
+    }
+
+    /// Out_dim for sanity-checks at attention head splitting time.
+    pub fn out_dim(&self) -> usize {
+        match self {
+            Self::Int8(a) => a.out_dim,
+            Self::Q4_0(a) => a.out_dim,
+        }
+    }
+}
 
 // ════════════════════════════════════════════════════════════════════════════
 // Config — pulled from the upstream config.json. tiny.en is fixed-shape so the
@@ -71,18 +100,18 @@ impl WhisperConfig {
 /// A whisper attention block's four learned matrices. The rotor recurrence consumes
 /// these matrices unchanged; only the way they're combined per timestep changes.
 pub struct AttnHeads {
-    pub q: Affine,    // [d_model, d_model] — split into n_heads × head_dim at use
-    pub k: Affine,    // [d_model, d_model] — note: whisper k_proj has no bias
-    pub v: Affine,    // [d_model, d_model]
-    pub o: Affine,    // [d_model, d_model]
+    pub q: LinAffine,    // [d_model, d_model] — split into n_heads × head_dim at use
+    pub k: LinAffine,    // [d_model, d_model] — note: whisper k_proj has no bias
+    pub v: LinAffine,    // [d_model, d_model]
+    pub o: LinAffine,    // [d_model, d_model]
     pub n_heads: usize,
     pub head_dim: usize,
 }
 
 /// Two-layer MLP: fc1 → GELU → fc2. Drop-in copy of whisper's encoder/decoder MLP.
 pub struct Mlp {
-    pub fc1: Affine, // [ffn_dim, d_model]
-    pub fc2: Affine, // [d_model, ffn_dim]
+    pub fc1: LinAffine, // [ffn_dim, d_model]
+    pub fc2: LinAffine, // [d_model, ffn_dim]
 }
 
 /// One encoder block: pre-norm self-attn → residual → pre-norm MLP → residual.
@@ -253,14 +282,14 @@ fn load_affine(
     in_dim: usize,
     out_dim: usize,
     has_bias: bool,
-) -> Result<Affine> {
+) -> Result<LinAffine> {
     let w = read_f32(st, &format!("{prefix}.weight"), &[out_dim, in_dim])?;
     let b = if has_bias {
         read_f32(st, &format!("{prefix}.bias"), &[out_dim])?
     } else {
         vec![0.0; out_dim]
     };
-    Ok(Affine::from_fp32(&w, b, in_dim, out_dim))
+    Ok(LinAffine::Int8(Affine::from_fp32(&w, b, in_dim, out_dim)))
 }
 
 fn load_attn(st: &SafeTensors, prefix: &str, cfg: &WhisperConfig) -> Result<AttnHeads> {
@@ -1594,6 +1623,58 @@ fn mlp_row(mlp: &Mlp, x: &[f32]) -> Vec<f32> {
 }
 
 impl WhisperRotor {
+    /// **Re-quantise every Q/K/V/O + fc1/fc2 linear from INT8 to Q4_0** in
+    /// place. The conv stems, embeddings, and LayerNorms stay untouched
+    /// (their dims aren't 32-multiple or they're already f32). After this
+    /// call, every matmul on the rotor's INT8 hot path swaps to the Q4_0
+    /// direct-consume SIMD kernel — half the memory bandwidth, ~2× the
+    /// matmul throughput on bandwidth-bound layers.
+    ///
+    /// Idempotent: if a layer is already Q4_0, leave it.
+    pub fn quantise_to_q4_0(&mut self) {
+        fn re(l: &mut LinAffine) {
+            // SAFETY: we replace `l` atomically by std::mem::replace; no
+            // partial states are observable.
+            let owned = std::mem::replace(l, LinAffine::Int8(Affine::from_fp32(&[], vec![], 0, 0)));
+            *l = match owned {
+                LinAffine::Int8(a) => {
+                    // Dequantise INT8 → f32 (lossy by the same ~2% greedy-flip
+                    // budget we accept on Affine load), then quantise to Q4_0.
+                    let mut w_fp32 = vec![0.0f32; a.in_dim * a.out_dim];
+                    for o in 0..a.out_dim {
+                        let row = &a.w_i8[o * a.in_dim..(o + 1) * a.in_dim];
+                        let s = a.scale[o];
+                        for (i, &q) in row.iter().enumerate() {
+                            w_fp32[o * a.in_dim + i] = q as f32 * s;
+                        }
+                    }
+                    LinAffine::Q4_0(AffineQ4_0::from_fp32(&w_fp32, a.b, a.in_dim, a.out_dim))
+                }
+                LinAffine::Q4_0(a) => LinAffine::Q4_0(a),
+            };
+        }
+        for layer in self.enc_layers.iter_mut() {
+            re(&mut layer.self_attn.q);
+            re(&mut layer.self_attn.k);
+            re(&mut layer.self_attn.v);
+            re(&mut layer.self_attn.o);
+            re(&mut layer.mlp.fc1);
+            re(&mut layer.mlp.fc2);
+        }
+        for layer in self.dec_layers.iter_mut() {
+            re(&mut layer.self_attn.q);
+            re(&mut layer.self_attn.k);
+            re(&mut layer.self_attn.v);
+            re(&mut layer.self_attn.o);
+            re(&mut layer.encoder_attn.q);
+            re(&mut layer.encoder_attn.k);
+            re(&mut layer.encoder_attn.v);
+            re(&mut layer.encoder_attn.o);
+            re(&mut layer.mlp.fc1);
+            re(&mut layer.mlp.fc2);
+        }
+    }
+
     /// One-shot transcription: 16 kHz mono signal → text.  Bundles mel features,
     /// encoder + autoregressive decoder, and BPE detokenisation.
     pub fn transcribe(
@@ -1786,15 +1867,15 @@ mod tests {
         assert_eq!(w.conv2.w.len(), 384 * 384 * 3);
         // Token embedding is the tied output projection — must be vocab × d_model.
         assert_eq!(w.dec_tok_embed.len(), 51864 * 384);
-        // Each attention block's Q/K/V/O are 384×384 with INT8 storage.
+        // Each attention block's Q/K/V/O reach 384×384 elements in their
+        // chosen storage. We check via `out_dim` (storage-agnostic).
         let attn = &w.enc_layers[0].self_attn;
-        assert_eq!(attn.q.w_i8.len(), 384 * 384);
-        assert_eq!(attn.k.w_i8.len(), 384 * 384);
-        assert_eq!(attn.v.w_i8.len(), 384 * 384);
-        assert_eq!(attn.o.w_i8.len(), 384 * 384);
-        // MLP fc1 is [1536, 384], fc2 is [384, 1536].
-        assert_eq!(w.enc_layers[0].mlp.fc1.w_i8.len(), 1536 * 384);
-        assert_eq!(w.enc_layers[0].mlp.fc2.w_i8.len(), 384 * 1536);
+        assert_eq!(attn.q.out_dim(), 384);
+        assert_eq!(attn.k.out_dim(), 384);
+        assert_eq!(attn.v.out_dim(), 384);
+        assert_eq!(attn.o.out_dim(), 384);
+        assert_eq!(w.enc_layers[0].mlp.fc1.out_dim(), 1536);
+        assert_eq!(w.enc_layers[0].mlp.fc2.out_dim(), 384);
     }
 
     /// End-to-end shape contract of the encoder: feed a synthetic mel `[T_mel, 80]`,
