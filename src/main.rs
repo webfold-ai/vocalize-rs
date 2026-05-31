@@ -54,6 +54,11 @@ fn main() -> anyhow::Result<()> {
     let parakeet_att_right: usize = arg_val("--parakeet-att-right")
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
+    // `--parakeet-quant {int8|q4_0}` swaps the quantisation. Sets the
+    // PARAKEET_QUANT env var that the loader reads on construction.
+    if let Some(q) = arg_val("--parakeet-quant") {
+        std::env::set_var("PARAKEET_QUANT", q);
+    }
     let parakeet_dir = arg_val("--parakeet-dir").unwrap_or_else(|| {
         match parakeet_variant.as_str() {
             "600m-en" => "models/parakeet-rnnt-0.6b".to_string(),
@@ -76,7 +81,8 @@ fn main() -> anyhow::Result<()> {
         match args[i].as_str() {
             "--model" | "--stream-bench" | "--mic-chunk-ms" | "--whisper-dir"
             | "--parakeet-dir" | "--parakeet-variant"
-            | "--parakeet-att-left" | "--parakeet-att-right" => i += 2,
+            | "--parakeet-att-left" | "--parakeet-att-right"
+            | "--parakeet-quant" => i += 2,
             a if a.starts_with("--") => i += 1,
             a => {
                 wav = Some(a.to_string());

@@ -646,7 +646,30 @@ fn maybe_read_f32(st: &SafeTensors, name: &str, expect_shape: &[usize]) -> Optio
     read_f32(st, name, expect_shape).ok()
 }
 
-/// Load `prefix.weight` [out, in] + `prefix.bias` [out] as INT8 Affine.
+/// Which quantisation scheme to use for parakeet's encoder/decoder linear
+/// weights at load time. Symmetric per-row INT8 (default; AVX-VNNI fast
+/// path) or GGML-style Q4_0 4-bit block quant (~½ the RAM, slower compute
+/// because no VNNI integration on Q4 yet — the kernel dequantises a block
+/// at a time then does f32 dot).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParakeetQuant {
+    Int8,
+    Q4_0,
+}
+
+impl ParakeetQuant {
+    /// Thread-local quant choice the loader reads. Set via
+    /// `ParakeetQuant::set_global(Q4_0)` before `Parakeet::load*`.
+    pub fn current() -> Self {
+        match std::env::var("PARAKEET_QUANT").as_deref() {
+            Ok("q4") | Ok("q4_0") | Ok("Q4_0") => Self::Q4_0,
+            _ => Self::Int8,
+        }
+    }
+}
+
+/// Load `prefix.weight` [out, in] + `prefix.bias` [out] as a LinAffine,
+/// quantising per `ParakeetQuant::current()`.
 fn build_affine(
     st: &SafeTensors,
     prefix: &str,
@@ -660,10 +683,13 @@ fn build_affine(
     } else {
         vec![0.0; out_dim]
     };
-    Ok(LinAffine::Int8(Affine::from_fp32(&w, b, in_dim, out_dim)))
+    Ok(match ParakeetQuant::current() {
+        ParakeetQuant::Int8 => LinAffine::Int8(Affine::from_fp32(&w, b, in_dim, out_dim)),
+        ParakeetQuant::Q4_0 => LinAffine::Q4_0(crate::q4_0::AffineQ4_0::from_fp32(&w, b, in_dim, out_dim)),
+    })
 }
 
-/// Load a Conv1d-1×1 stored as `[out_dim, in_dim, 1]` as an Affine [in_dim → out_dim].
+/// Load a Conv1d-1×1 stored as `[out_dim, in_dim, 1]` per `ParakeetQuant`.
 fn build_affine_conv1d_1x1(
     st: &SafeTensors,
     prefix: &str,
@@ -677,7 +703,10 @@ fn build_affine_conv1d_1x1(
     } else {
         vec![0.0; out_dim]
     };
-    Ok(LinAffine::Int8(Affine::from_fp32(&w, b, in_dim, out_dim)))
+    Ok(match ParakeetQuant::current() {
+        ParakeetQuant::Int8 => LinAffine::Int8(Affine::from_fp32(&w, b, in_dim, out_dim)),
+        ParakeetQuant::Q4_0 => LinAffine::Q4_0(crate::q4_0::AffineQ4_0::from_fp32(&w, b, in_dim, out_dim)),
+    })
 }
 
 fn load_ln(st: &SafeTensors, prefix: &str, d: usize) -> Result<Normalize> {
