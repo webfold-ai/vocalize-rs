@@ -188,6 +188,24 @@ impl AffineQ4_0 {
         self.data.len()
     }
 
+    /// Owned-copy bias accessor (for the GPU loader).
+    pub fn bias_vec(&self) -> Vec<f32> {
+        self.b.clone()
+    }
+
+    /// Reconstruct the original f32 weight matrix from Q4_0 packed nibbles
+    /// + per-block fp16 scales. Used by the GPU loader to upload as f16.
+    pub fn dequantise(&self) -> Vec<f32> {
+        let blocks_per_row = self.in_dim / QK4_0;
+        let row_bytes = blocks_per_row * Q4_0_BLOCK_BYTES;
+        let mut out = Vec::with_capacity(self.out_dim * self.in_dim);
+        for o in 0..self.out_dim {
+            let row = &self.data[o * row_bytes..(o + 1) * row_bytes];
+            out.extend(dequantise_q4_0(row, self.in_dim));
+        }
+        out
+    }
+
     /// One frame: `out[o] = bias[o] + Σ_block scale_b * Σ_lane (nibble_signed[b,lane] * x[b·32 + lane])`.
     /// Vector-accumulates across blocks (one row → one horizontal sum) so the
     /// per-block scale multiply rides a single FMA into the row accumulator.

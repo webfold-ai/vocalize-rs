@@ -62,6 +62,26 @@ impl LinAffine {
         }
     }
 
+    /// Reconstruct the f32 weight matrix [out_dim, in_dim] from whatever
+    /// quantised form the LinAffine holds. Used by the GPU loader to
+    /// re-pack as f16 for the linear_f16w kernel.
+    pub fn dequantise(&self) -> Vec<f32> {
+        match self {
+            Self::Int8(a) => a.dequantise(),
+            Self::Q4_0(a) => a.dequantise(),
+            Self::Vnni(_) => panic!("LinAffine::Vnni doesn't expose dequantise; parakeet loader uses Int8/Q4_0"),
+        }
+    }
+
+    /// Owned-copy bias accessor.
+    pub fn bias_vec(&self) -> Vec<f32> {
+        match self {
+            Self::Int8(a) => a.bias_vec(),
+            Self::Q4_0(a) => a.bias_vec(),
+            Self::Vnni(_) => panic!("LinAffine::Vnni doesn't expose bias_vec; parakeet loader uses Int8/Q4_0"),
+        }
+    }
+
     /// Single-row apply: `out[..out_dim] = self · x + bias`. Avoids the
     /// per-call `[x.to_vec()]` clone + result `Vec<Vec<f32>>` allocation that
     /// the batch `apply` incurs for one-row callers (e.g. autoregressive

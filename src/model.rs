@@ -147,6 +147,28 @@ impl Affine {
         Self::from_fp32(&w_fp32, vec![0.0; out_dim], in_dim, out_dim)
     }
 
+    /// Reconstruct the original f32 weight matrix from INT8 + per-row scale.
+    /// Used by the GPU loader to upload as f16.
+    pub fn dequantise(&self) -> Vec<f32> {
+        let n = self.in_dim;
+        let mut out = Vec::with_capacity(self.out_dim * n);
+        for o in 0..self.out_dim {
+            let s = self.scale[o];
+            for i in 0..n {
+                out.push(self.w_i8[o * n + i] as f32 * s);
+            }
+        }
+        out
+    }
+    /// Owned-copy accessor for the bias vector.
+    pub fn bias_vec(&self) -> Vec<f32> {
+        self.b.clone()
+    }
+    /// Dims (in_dim, out_dim).
+    pub fn dims(&self) -> (usize, usize) {
+        (self.in_dim, self.out_dim)
+    }
+
     /// Quantise an fp32 weight tensor to symmetric per-row int8 at load time.
     pub(crate) fn from_fp32(w_fp32: &[f32], b: Vec<f32>, in_dim: usize, out_dim: usize) -> Self {
         assert_eq!(w_fp32.len(), in_dim * out_dim);
@@ -214,6 +236,12 @@ impl Normalize {
         debug_assert_eq!(w.len(), b.len());
         Normalize { w, b, eps: 1e-5 }
     }
+    /// Owned-copy accessor: (weight, bias). Used by the GPU loader.
+    pub fn weights_vec(&self) -> (Vec<f32>, Vec<f32>) {
+        (self.w.clone(), self.b.clone())
+    }
+    /// Layernorm epsilon (matches CPU path; pass to layernorm_batched).
+    pub fn eps(&self) -> f32 { self.eps }
     pub(crate) fn apply(&self, seq: &[Vec<f32>]) -> Vec<Vec<f32>> {
         use rayon::prelude::*;
         seq.par_iter()
