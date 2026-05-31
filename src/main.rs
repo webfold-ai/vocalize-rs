@@ -8,6 +8,7 @@
 //! Runs the sovereign rotor SSM (candle/whisper removed). The checkpoint comes from `--model`,
 //! else $VOCALIZE_MODEL, defaulting to models/rotor.safetensors. Streaming for `--mic`, batch for files.
 
+use std::io::Write;
 use std::time::Instant;
 use vocalize::audio;
 use vocalize::engine::{AcousticEngine, SsmStreamingEngine, SttEngine};
@@ -176,45 +177,50 @@ fn run_file(eng: &mut dyn SttEngine, path: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Live microphone dictation: record an utterance (Enter to stop), transcribe, and
-/// either append the words or apply a voice command ("scratch that", "cap that").
-/// Audio is fed in `chunk_ms`-sized chunks so a streaming engine shows partials as
-/// they commit. The chunk size directly controls user-perceived latency: at the
-/// 50 ms default the dictation latency is ≈ 51 ms (chunk + < 1 ms processing on
-/// the INT8 + AVX2 + Rayon path). Override with `--mic-chunk-ms <n>`.
+/// Live microphone dictation: speak and the partial transcript updates in place
+/// every `chunk_ms` of wall time. Press Enter to commit the current utterance —
+/// then either append the words to the document or apply a voice command. Chunk
+/// size directly controls user-perceived dictation latency (default 50 ms ⇒
+/// ≈ 51 ms latency on the INT8 + AVX2 + Rayon path).
 fn run_mic(eng: &mut dyn SttEngine, chunk_ms: usize) -> anyhow::Result<()> {
     use vocalize::commands::{parse_command, TextBuffer};
     use vocalize::mic;
 
     println!("Input:  via {} (no audio lib linked)", mic::backend_name()?);
     println!("Chunk:  {chunk_ms} ms (≈ {chunk_ms} ms dictation latency on this hardware)");
-    println!("\nLive dictation. Speak, then press [Enter] to transcribe. Ctrl-C to quit.");
+    println!("\nLive dictation. Speak — partial transcript appears as you talk.");
+    println!("[Enter] to commit the utterance · Ctrl-C to quit");
     println!("Voice commands: \"scratch that\", \"new line\", \"cap that\", …\n");
 
     let chunk_samples = (chunk_ms * 16_000) / 1_000;
     let mut doc = TextBuffer::new();
     loop {
-        mic::prompt("🎙  recording — [Enter] to stop… ");
-        let pcm = mic::record_until_enter()?;
-        let secs = pcm.len() as f32 / 16_000.0;
-        if secs < 0.2 {
-            println!("(too short, skipped)");
-            continue;
-        }
-
+        mic::prompt("🎙  ");
         let t0 = Instant::now();
         let mut partial = String::new();
-        for chunk in pcm.chunks(chunk_samples) {
-            let p = eng.push_audio(chunk);
+        let mut sample_count = 0usize;
+        // Closure borrows `eng` mutably for the whole streaming call; after the
+        // recorder stops, `eng` is free again for `finalize()`. Each chunk arrives
+        // every `chunk_ms` of wall time, processed in <3 ms, partial reprinted in
+        // place over the same line via `\r`.
+        mic::record_streaming(chunk_samples, |samples| {
+            sample_count += samples.len();
+            let p = eng.push_audio(samples);
             if !p.is_empty() && p != partial {
-                partial = p;
-                mic::prompt(&format!("\r   … {partial}                    "));
+                partial = p.clone();
+                print!("\r🎙  {p}                              ");
+                let _ = std::io::stdout().flush();
             }
+        })?;
+        let secs = sample_count as f32 / 16_000.0;
+        if secs < 0.2 {
+            println!("\r(too short, skipped)            ");
+            continue;
         }
         let utterance = eng.finalize();
         let rt = secs / t0.elapsed().as_secs_f32();
         let utter = utterance.trim();
-        println!("\r   heard ({secs:.1}s, {rt:.0}x rt): {utter:?}                    ");
+        println!("\r   heard ({secs:.1}s, {rt:.0}× rt): {utter:?}                    ");
 
         // A whole-utterance voice command edits the document; otherwise append words.
         if let Some(cmd) = parse_command(utter) {
