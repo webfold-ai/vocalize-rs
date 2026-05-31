@@ -215,15 +215,106 @@ impl Normalize {
         Normalize { w, b, eps: 1e-5 }
     }
     pub(crate) fn apply(&self, seq: &[Vec<f32>]) -> Vec<Vec<f32>> {
-        seq.iter()
+        use rayon::prelude::*;
+        seq.par_iter()
             .map(|x| {
-                let d = x.len();
-                let mean = x.iter().sum::<f32>() / d as f32;
-                let var = x.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / d as f32;
-                let inv = 1.0 / (var + self.eps).sqrt();
-                (0..d).map(|j| (x[j] - mean) * inv * self.w[j] + self.b[j]).collect()
+                let mut out = vec![0.0f32; x.len()];
+                layernorm_row(x, &self.w, &self.b, self.eps, &mut out);
+                out
             })
             .collect()
+    }
+}
+
+/// Single-row LayerNorm: `out = ((x - mean(x)) / √(var + eps)) * w + b`.
+/// AVX2+FMA fast path: SIMD'd mean, SIMD'd variance, broadcast inv-stddev,
+/// FMA chain for the per-element scale+bias.  Scalar fallback for non-x86.
+#[inline]
+pub(crate) fn layernorm_row(x: &[f32], w: &[f32], b: &[f32], eps: f32, out: &mut [f32]) {
+    let d = x.len();
+    debug_assert_eq!(w.len(), d);
+    debug_assert_eq!(b.len(), d);
+    debug_assert_eq!(out.len(), d);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            // SAFETY: feature-detected; lengths checked above.
+            unsafe { layernorm_row_avx2(x.as_ptr(), w.as_ptr(), b.as_ptr(), eps, out.as_mut_ptr(), d) };
+            return;
+        }
+    }
+    let mean = x.iter().sum::<f32>() / d as f32;
+    let var = x.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / d as f32;
+    let inv = 1.0 / (var + eps).sqrt();
+    for j in 0..d {
+        out[j] = (x[j] - mean) * inv * w[j] + b[j];
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn layernorm_row_avx2(
+    x: *const f32,
+    w: *const f32,
+    b: *const f32,
+    eps: f32,
+    out: *mut f32,
+    d: usize,
+) {
+    use std::arch::x86_64::*;
+    // ── Pass 1: mean ──
+    let mut acc = _mm256_setzero_ps();
+    let n8 = d & !7;
+    let mut i = 0usize;
+    while i < n8 {
+        acc = _mm256_add_ps(acc, _mm256_loadu_ps(x.add(i)));
+        i += 8;
+    }
+    let mut buf = [0.0f32; 8];
+    _mm256_storeu_ps(buf.as_mut_ptr(), acc);
+    let mut sum: f32 = buf.iter().sum();
+    while i < d {
+        sum += *x.add(i);
+        i += 1;
+    }
+    let mean = sum / d as f32;
+    // ── Pass 2: variance (SIMD (x - mean)^2 sum) ──
+    let mean_v = _mm256_set1_ps(mean);
+    let mut var_acc = _mm256_setzero_ps();
+    i = 0;
+    while i < n8 {
+        let xv = _mm256_loadu_ps(x.add(i));
+        let diff = _mm256_sub_ps(xv, mean_v);
+        var_acc = _mm256_fmadd_ps(diff, diff, var_acc);
+        i += 8;
+    }
+    _mm256_storeu_ps(buf.as_mut_ptr(), var_acc);
+    let mut var: f32 = buf.iter().sum();
+    while i < d {
+        let diff = *x.add(i) - mean;
+        var += diff * diff;
+        i += 1;
+    }
+    var /= d as f32;
+    let inv_std = 1.0 / (var + eps).sqrt();
+    // ── Pass 3: normalise + affine via FMA ──
+    let inv_v = _mm256_set1_ps(inv_std);
+    let neg_mean_inv = _mm256_set1_ps(-mean * inv_std);
+    i = 0;
+    while i < n8 {
+        let xv = _mm256_loadu_ps(x.add(i));
+        // (x - mean) * inv_std  =  x * inv_std + (-mean * inv_std)
+        let normed = _mm256_fmadd_ps(xv, inv_v, neg_mean_inv);
+        let wv = _mm256_loadu_ps(w.add(i));
+        let bv = _mm256_loadu_ps(b.add(i));
+        let result = _mm256_fmadd_ps(normed, wv, bv);
+        _mm256_storeu_ps(out.add(i), result);
+        i += 8;
+    }
+    while i < d {
+        let xv = *x.add(i);
+        *out.add(i) = (xv - mean) * inv_std * *w.add(i) + *b.add(i);
+        i += 1;
     }
 }
 

@@ -432,13 +432,15 @@ impl WhisperRotor {
 /// Naive triple loop — kept simple because the stems run once per utterance and
 /// dominate ≲ 30 ms of the whole pipeline at d=384, T=3000.
 fn conv1d_f32(conv: &Conv1d, x: &[Vec<f32>]) -> Vec<Vec<f32>> {
+    use rayon::prelude::*;
     let t = x.len();
     let t_out = (t + 2 * conv.padding).saturating_sub(conv.kernel) / conv.stride + 1;
     let mut out = vec![vec![0.0f32; conv.out_ch]; t_out];
     let kernel = conv.kernel;
     let in_ch = conv.in_ch;
     let pad = conv.padding as isize;
-    for (to, out_t) in out.iter_mut().enumerate() {
+    // Outer loop independent across output positions — Rayon-parallelise.
+    out.par_iter_mut().enumerate().for_each(|(to, out_t)| {
         let base = (to * conv.stride) as isize - pad;
         for o in 0..conv.out_ch {
             let mut acc = conv.b[o];
@@ -449,15 +451,18 @@ fn conv1d_f32(conv: &Conv1d, x: &[Vec<f32>]) -> Vec<Vec<f32>> {
                     continue;
                 }
                 let xi = &x[ti as usize];
-                // w_row is [in_ch, kernel] flat — channel-major for this kernel pos.
                 let w_kpos = k;
+                // Inner `ic` loop is strided in the weight (stride=kernel=3);
+                // rustc with target-cpu=native still auto-vectorises this
+                // reasonably (FMA chain on 8 lanes via gather-and-FMA),
+                // but the dominant win on conv1d is the Rayon parallelism above.
                 for ic in 0..in_ch {
                     acc += w_row[ic * kernel + w_kpos] * xi[ic];
                 }
             }
             out_t[o] = acc;
         }
-    }
+    });
     out
 }
 
@@ -1003,6 +1008,10 @@ struct CrossKV {
     k: Vec<Vec<Vec<f32>>>,
     /// Per layer: V projection of encoder output, shape `[T_enc, d_model]`.
     v: Vec<Vec<Vec<f32>>>,
+    /// Per layer: per-head pre-quantised K for VPDPBUSD scoring.
+    /// Computed lazily on first cross-attn call when AVX-VNNI is available;
+    /// re-used across all ~24 autoregressive decoder steps.
+    k_q_per_head: Vec<Option<Vec<KHeadQuant>>>,
 }
 
 impl WhisperRotor {
@@ -1015,7 +1024,26 @@ impl WhisperRotor {
             k.push(layer.encoder_attn.k.apply(enc_out));
             v.push(layer.encoder_attn.v.apply(enc_out));
         }
-        CrossKV { k, v }
+        // Pre-quantise K per layer per head ONCE (used across all ~24
+        // autoregressive decoder steps).  Only when AVX-VNNI is available.
+        let n_layers = self.dec_layers.len();
+        let n_heads = self.cfg.n_heads;
+        let head_dim = self.cfg.head_dim;
+        let t_enc = enc_out.len();
+        let mut k_q_per_head = Vec::with_capacity(n_layers);
+        let vnni_available =
+            std::is_x86_feature_detected!("avxvnni") && head_dim == 64;
+        for li in 0..n_layers {
+            if vnni_available {
+                let per_head: Vec<KHeadQuant> = (0..n_heads)
+                    .map(|h| quantise_k_head_i8(&k[li], h * head_dim, head_dim, t_enc))
+                    .collect();
+                k_q_per_head.push(Some(per_head));
+            } else {
+                k_q_per_head.push(None);
+            }
+        }
+        CrossKV { k, v, k_q_per_head }
     }
 
     /// Cross-attention for one decoder layer using pre-projected encoder K/V.
@@ -1027,6 +1055,7 @@ impl WhisperRotor {
         q_input: &[Vec<f32>],
         k_enc: &[Vec<f32>],
         v_enc: &[Vec<f32>],
+        k_q: Option<&[KHeadQuant]>,
     ) -> Vec<Vec<f32>> {
         let n_dec = q_input.len();
         let t_enc = k_enc.len();
@@ -1107,7 +1136,7 @@ impl WhisperRotor {
             // ── cross-attention block (encoder K/V cached) ──
             let h_ln = layer.encoder_attn_ln.apply(&x);
             let h_cross =
-                Self::cross_attn_with_cache(&layer.encoder_attn, &h_ln, &cross.k[li], &cross.v[li]);
+                Self::cross_attn_with_cache(&layer.encoder_attn, &h_ln, &cross.k[li], &cross.v[li], cross.k_q_per_head[li].as_deref());
             for (xv, hv) in x.iter_mut().zip(h_cross) {
                 for (a, b) in xv.iter_mut().zip(hv) {
                     *a += b;
@@ -1252,7 +1281,7 @@ impl WhisperRotor {
             // to push past `2π`).
             let h_ln = apply_ln_row(&layer.encoder_attn_ln, &x);
             let h_cross =
-                cross_attn_row(&layer.encoder_attn, &h_ln, &cross.k[li], &cross.v[li]);
+                cross_attn_row(&layer.encoder_attn, &h_ln, &cross.k[li], &cross.v[li], cross.k_q_per_head[li].as_deref());
             for (a, b) in x.iter_mut().zip(h_cross) {
                 *a += b;
             }
@@ -1323,7 +1352,7 @@ impl WhisperRotor {
             // Self-attn: one Q row against the cached K, V (positions 0..=pos).
             // Causal masking is implicit — the cache contains only positions
             // emitted up to and including this step.
-            let h_attn = cross_attn_row(&layer.self_attn, &h_ln, &kv.k[li], &kv.v[li]);
+            let h_attn = cross_attn_row(&layer.self_attn, &h_ln, &kv.k[li], &kv.v[li], None);
             for (a, b) in x.iter_mut().zip(h_attn) {
                 *a += b;
             }
@@ -1331,7 +1360,7 @@ impl WhisperRotor {
             // ── cross-attn (one Q row, encoder K/V cached upstream) ──
             let h_ln = apply_ln_row(&layer.encoder_attn_ln, &x);
             let h_cross =
-                cross_attn_row(&layer.encoder_attn, &h_ln, &cross.k[li], &cross.v[li]);
+                cross_attn_row(&layer.encoder_attn, &h_ln, &cross.k[li], &cross.v[li], cross.k_q_per_head[li].as_deref());
             for (a, b) in x.iter_mut().zip(h_cross) {
                 *a += b;
             }
@@ -1395,7 +1424,7 @@ impl WhisperRotor {
             // ── cross-attn (one Q row, full encoder K/V cache) ──
             let h_ln = apply_ln_row(&layer.encoder_attn_ln, &x);
             let h_cross =
-                cross_attn_row(&layer.encoder_attn, &h_ln, &cross.k[li], &cross.v[li]);
+                cross_attn_row(&layer.encoder_attn, &h_ln, &cross.k[li], &cross.v[li], cross.k_q_per_head[li].as_deref());
             for (a, b) in x.iter_mut().zip(h_cross) {
                 *a += b;
             }
@@ -1868,6 +1897,7 @@ fn cross_attn_row(
     q_input: &[f32],
     k_enc: &[Vec<f32>],
     v_enc: &[Vec<f32>],
+    k_q_cached: Option<&[KHeadQuant]>,
 ) -> Vec<f32> {
     let n_heads = attn.n_heads;
     let head_dim = attn.head_dim;
@@ -1880,16 +1910,35 @@ fn cross_attn_row(
 
     let mut out = vec![0.0f32; d];
     let mut scores = vec![0.0f32; t_enc];
+    // VNNI scoring uses pre-quantised K (passed in via `k_q_cached`); falls
+    // back to f32 dot when unavailable.  `k_q_cached` must be quantised
+    // ONCE per encoder output and reused across decoder steps — quantising
+    // per-call would dwarf the per-dot savings.
     for h in 0..n_heads {
         let off = h * head_dim;
         let q_h = &q[off..off + head_dim];
         let mut mx = f32::NEG_INFINITY;
-        for ks in 0..t_enc {
-            let kv = &k_enc[ks][off..off + head_dim];
-            let s = dot_f32(q_h, kv, head_dim) * scale;
-            scores[ks] = s;
-            if s > mx {
-                mx = s;
+        if let Some(kq_per_head) = k_q_cached {
+            let kq = &kq_per_head[h];
+            let (q_u8, q_scale) = quantise_q_row_u8(q_h);
+            for ks in 0..t_enc {
+                let kv_i8 = &kq.data[ks * head_dim..(ks + 1) * head_dim];
+                let raw = dot_u8_i8_vnni_64(q_u8.as_slice(), kv_i8);
+                let real = raw - 128 * kq.row_sum[ks];
+                let s = (real as f32) * q_scale * kq.scale[ks] * scale;
+                scores[ks] = s;
+                if s > mx {
+                    mx = s;
+                }
+            }
+        } else {
+            for ks in 0..t_enc {
+                let kv = &k_enc[ks][off..off + head_dim];
+                let s = dot_f32(q_h, kv, head_dim) * scale;
+                scores[ks] = s;
+                if s > mx {
+                    mx = s;
+                }
             }
         }
         let sum = softmax_subtract_max_exp_sum(&mut scores, mx);
@@ -2131,9 +2180,9 @@ impl WhisperRotor {
             let h_attn = match mode {
                 AttnCacheMode::Lookup(cache) => match cache.lookup(li, &h_ln) {
                     Some(cached) => cached.to_vec(),
-                    None => cross_attn_row(&layer.self_attn, &h_ln, &kv.k[li], &kv.v[li]),
+                    None => cross_attn_row(&layer.self_attn, &h_ln, &kv.k[li], &kv.v[li], None),
                 },
-                _ => cross_attn_row(&layer.self_attn, &h_ln, &kv.k[li], &kv.v[li]),
+                _ => cross_attn_row(&layer.self_attn, &h_ln, &kv.k[li], &kv.v[li], None),
             };
             // Record (h_ln → h_attn) if calibrating.
             if let AttnCacheMode::Record(cache) = mode {
@@ -2144,7 +2193,7 @@ impl WhisperRotor {
                 *a += *b;
             }
             let h_ln = apply_ln_row(&layer.encoder_attn_ln, &x);
-            let h_cross = cross_attn_row(&layer.encoder_attn, &h_ln, &cross.k[li], &cross.v[li]);
+            let h_cross = cross_attn_row(&layer.encoder_attn, &h_ln, &cross.k[li], &cross.v[li], cross.k_q_per_head[li].as_deref());
             for (a, b) in x.iter_mut().zip(h_cross) {
                 *a += b;
             }
