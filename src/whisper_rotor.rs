@@ -591,6 +591,101 @@ unsafe fn dot_f32_avx2(a: *const f32, b: *const f32, n: usize) -> f32 {
     s
 }
 
+/// Per-head pre-quantisation of K to i8 for VPDPBUSD attention scoring.
+struct KHeadQuant {
+    /// `t × head_dim` packed i8 rows (one row per key timestep).
+    data: Vec<i8>,
+    /// Per-row scale (max_abs / 127).
+    scale: Vec<f32>,
+    /// Per-row Σ k_i8 — needed for the 128-correction step when q is held as u8.
+    row_sum: Vec<i32>,
+}
+
+/// Quantise one head's K rows (`t` of them, each `head_dim` wide) to i8 + per-
+/// row scale + per-row sum. One pass per row; total cost ~`t · head_dim`.
+fn quantise_k_head_i8(
+    k: &[Vec<f32>],
+    head_off: usize,
+    head_dim: usize,
+    t: usize,
+) -> KHeadQuant {
+    let mut data = vec![0i8; t * head_dim];
+    let mut scale = vec![0.0f32; t];
+    let mut row_sum = vec![0i32; t];
+    for ks in 0..t {
+        let row_f32 = &k[ks][head_off..head_off + head_dim];
+        let max_abs = row_f32
+            .iter()
+            .fold(0.0f32, |acc, &v| acc.max(v.abs()));
+        let s = if max_abs > 1e-12 { max_abs / 127.0 } else { 1.0 };
+        let inv = 1.0 / s;
+        let dst = &mut data[ks * head_dim..(ks + 1) * head_dim];
+        let mut row_sum_i: i32 = 0;
+        for (di, &v) in dst.iter_mut().zip(row_f32) {
+            let q = (v * inv).round().clamp(-127.0, 127.0) as i8;
+            *di = q;
+            row_sum_i += q as i32;
+        }
+        scale[ks] = s;
+        row_sum[ks] = row_sum_i;
+    }
+    KHeadQuant { data, scale, row_sum }
+}
+
+/// Quantise one Q row (head_dim wide) to u8 = i8+128 + scale.
+fn quantise_q_row_u8(q: &[f32]) -> (Vec<u8>, f32) {
+    let max_abs = q.iter().fold(0.0f32, |acc, &v| acc.max(v.abs()));
+    let s = if max_abs > 1e-12 { max_abs / 127.0 } else { 1.0 };
+    let inv = 1.0 / s;
+    let u8s: Vec<u8> = q
+        .iter()
+        .map(|&v| {
+            let qi = (v * inv).round().clamp(-127.0, 127.0) as i8;
+            (qi as i16 + 128) as u8
+        })
+        .collect();
+    (u8s, s)
+}
+
+/// Specialised VPDPBUSD dot product for head_dim=64 (2 chunks of 32).
+/// `u_u8` are u8 (q + 128), `i_i8` are i8 (k). Returns i32 dot product.
+#[inline]
+fn dot_u8_i8_vnni_64(u_u8: &[u8], i_i8: &[i8]) -> i32 {
+    debug_assert_eq!(u_u8.len(), 64);
+    debug_assert_eq!(i_i8.len(), 64);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avxvnni") {
+            // SAFETY: feature-detected; lengths checked.
+            return unsafe { dot_u8_i8_vnni_64_avx(u_u8.as_ptr(), i_i8.as_ptr()) };
+        }
+    }
+    // Scalar fallback (used in tests on non-x86 / no-VNNI hosts).
+    let mut s = 0i32;
+    for j in 0..64 {
+        s += (u_u8[j] as i16 * i_i8[j] as i16) as i32;
+    }
+    s
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avxvnni")]
+unsafe fn dot_u8_i8_vnni_64_avx(u_u8: *const u8, i_i8: *const i8) -> i32 {
+    use std::arch::x86_64::*;
+    // Two 32-lane VPDPBUSD calls accumulate into one __m256i (8 i32 lanes).
+    let mut acc = _mm256_setzero_si256();
+    let u0 = _mm256_loadu_si256(u_u8.add(0) as *const __m256i);
+    let i0 = _mm256_loadu_si256(i_i8.add(0) as *const __m256i);
+    acc = _mm256_dpbusd_avx_epi32(acc, u0, i0);
+    let u1 = _mm256_loadu_si256(u_u8.add(32) as *const __m256i);
+    let i1 = _mm256_loadu_si256(i_i8.add(32) as *const __m256i);
+    acc = _mm256_dpbusd_avx_epi32(acc, u1, i1);
+    // Horizontal sum (8 lanes → scalar).
+    let mut buf = [0i32; 8];
+    _mm256_storeu_si256(buf.as_mut_ptr() as *mut __m256i, acc);
+    buf.iter().sum()
+}
+
 /// In-place stable softmax over `scores`: replaces each `s[i]` with
 /// `exp(s[i] - max)` and returns the sum. Vectorised over 8 lanes via
 /// `exp_ps_avx2`; positions with `NEG_INFINITY` (causal mask) clamp to
@@ -759,6 +854,20 @@ fn softmax_attn(attn: &AttnHeads, x: &[Vec<f32>], causal: bool) -> Vec<Vec<f32>>
     let k = attn.k.apply(x);
     let v = attn.v.apply(x);
 
+    // ── VNNI fast path for attention scoring ──
+    // Quantise K to i8 per head once (T × head_dim slice each), and
+    // accumulate per-row sums for the +128 correction. Q is quantised
+    // per-ti inside the parallel loop (cheap, T quantisations total).
+    // VPDPBUSD does 32 lanes per call; head_dim=64 → 2 calls per dot,
+    // replacing 8 f32 FMAs per dot in the previous AVX2 path.
+    let vnni_available = std::is_x86_feature_detected!("avxvnni");
+    let mut k_quant_per_head: Vec<KHeadQuant> = Vec::new();
+    if vnni_available {
+        k_quant_per_head = (0..n_heads)
+            .map(|h| quantise_k_head_i8(&k, h * head_dim, head_dim, t))
+            .collect();
+    }
+
     // Output buffer (concatenated heads), zero-init. Each row `o[ti]` is
     // written by exactly the head slices for query position `ti` — fully
     // disjoint across `ti`, so we can `par_iter_mut` over rows. Heads stay
@@ -779,20 +888,44 @@ fn softmax_attn(attn: &AttnHeads, x: &[Vec<f32>], causal: bool) -> Vec<Vec<f32>>
                     let off = h * head_dim;
                     let qi = &q[ti][off..off + head_dim];
                     let mut max_score = f32::NEG_INFINITY;
-                    // Raw scores QK^T·scale, causal mask honoured if requested.
-                    // SIMD dot product per head_dim (=64) — exactly 8 AVX2
-                    // lanes × 8 FMAs each iteration.
                     let causal_end = if causal { ti + 1 } else { t };
-                    for ks in 0..t {
-                        if causal && ks >= causal_end {
-                            scores[ks] = f32::NEG_INFINITY;
-                            continue;
+                    // ── VNNI scoring path ──
+                    // Quantise this q row to (u8 = i8+128) once, then
+                    // VPDPBUSD against each pre-quantised K row, apply
+                    // (scale_q × scale_k × scale) and -128·Σk correction.
+                    if vnni_available {
+                        let kq = &k_quant_per_head[h];
+                        let (q_u8, q_scale) = quantise_q_row_u8(qi);
+                        for ks in 0..t {
+                            if causal && ks >= causal_end {
+                                scores[ks] = f32::NEG_INFINITY;
+                                continue;
+                            }
+                            let kv_i8 = &kq.data[ks * head_dim..(ks + 1) * head_dim];
+                            // VPDPBUSD on u8 × i8 → i32 dot product.
+                            let raw = dot_u8_i8_vnni_64(q_u8.as_slice(), kv_i8);
+                            // Correction: (q_u8) · k_i8 = (q_i8 + 128) · k_i8
+                            //                          = q_i8 · k_i8 + 128·Σk_i8
+                            let real = raw - 128 * kq.row_sum[ks];
+                            let s = (real as f32) * q_scale * kq.scale[ks] * scale;
+                            scores[ks] = s;
+                            if s > max_score {
+                                max_score = s;
+                            }
                         }
-                        let ks_vec = &k[ks][off..off + head_dim];
-                        let s = dot_f32(qi, ks_vec, head_dim) * scale;
-                        scores[ks] = s;
-                        if s > max_score {
-                            max_score = s;
+                    } else {
+                        // AVX2 f32×f32 fallback.
+                        for ks in 0..t {
+                            if causal && ks >= causal_end {
+                                scores[ks] = f32::NEG_INFINITY;
+                                continue;
+                            }
+                            let ks_vec = &k[ks][off..off + head_dim];
+                            let s = dot_f32(qi, ks_vec, head_dim) * scale;
+                            scores[ks] = s;
+                            if s > max_score {
+                                max_score = s;
+                            }
                         }
                     }
                     // Stable softmax: subtract max, exp, normalise.
