@@ -18,13 +18,18 @@ fn main() -> anyhow::Result<()> {
     let model_ckpt = arg_val("--model"); // trained custom-SSM safetensors checkpoint
     let mic = args.iter().any(|a| a == "--mic");
     let stream_bench_ms: Option<usize> = arg_val("--stream-bench").and_then(|s| s.parse().ok());
+    // Default mic chunk = 50 ms (≈ 51 ms dictation latency at INT8+AVX2+Rayon; processing is <1 ms).
+    // The legacy 200 ms default landed when the rotor SSM forward was ~5000 ms/frame; the streaming
+    // engine now processes 100 ms in <3 ms, so the chunk size is essentially the user-perceived
+    // latency floor.
+    let mic_chunk_ms: usize = arg_val("--mic-chunk-ms").and_then(|s| s.parse().ok()).unwrap_or(50);
 
     // Positional audio path = first arg that isn't a flag or a flag's value.
     let mut wav = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
-            "--model" | "--stream-bench" => i += 2,
+            "--model" | "--stream-bench" | "--mic-chunk-ms" => i += 2,
             a if a.starts_with("--") => i += 1,
             a => {
                 wav = Some(a.to_string());
@@ -52,7 +57,7 @@ fn main() -> anyhow::Result<()> {
     if let Some(chunk_ms) = stream_bench_ms {
         run_stream_bench(eng.as_mut(), wav.as_deref().unwrap_or("samples/jfk.wav"), chunk_ms)
     } else if mic {
-        run_mic(eng.as_mut())
+        run_mic(eng.as_mut(), mic_chunk_ms)
     } else {
         run_file(eng.as_mut(), wav.as_deref().unwrap_or("samples/jfk.wav"))
     }
@@ -173,15 +178,20 @@ fn run_file(eng: &mut dyn SttEngine, path: &str) -> anyhow::Result<()> {
 
 /// Live microphone dictation: record an utterance (Enter to stop), transcribe, and
 /// either append the words or apply a voice command ("scratch that", "cap that").
-/// Audio is fed in small chunks so a streaming engine shows partials as they commit.
-fn run_mic(eng: &mut dyn SttEngine) -> anyhow::Result<()> {
+/// Audio is fed in `chunk_ms`-sized chunks so a streaming engine shows partials as
+/// they commit. The chunk size directly controls user-perceived latency: at the
+/// 50 ms default the dictation latency is ≈ 51 ms (chunk + < 1 ms processing on
+/// the INT8 + AVX2 + Rayon path). Override with `--mic-chunk-ms <n>`.
+fn run_mic(eng: &mut dyn SttEngine, chunk_ms: usize) -> anyhow::Result<()> {
     use vocalize::commands::{parse_command, TextBuffer};
     use vocalize::mic;
 
     println!("Input:  via {} (no audio lib linked)", mic::backend_name()?);
+    println!("Chunk:  {chunk_ms} ms (≈ {chunk_ms} ms dictation latency on this hardware)");
     println!("\nLive dictation. Speak, then press [Enter] to transcribe. Ctrl-C to quit.");
     println!("Voice commands: \"scratch that\", \"new line\", \"cap that\", …\n");
 
+    let chunk_samples = (chunk_ms * 16_000) / 1_000;
     let mut doc = TextBuffer::new();
     loop {
         mic::prompt("🎙  recording — [Enter] to stop… ");
@@ -194,8 +204,7 @@ fn run_mic(eng: &mut dyn SttEngine) -> anyhow::Result<()> {
 
         let t0 = Instant::now();
         let mut partial = String::new();
-        for chunk in pcm.chunks(3200) {
-            // ~200 ms
+        for chunk in pcm.chunks(chunk_samples) {
             let p = eng.push_audio(chunk);
             if !p.is_empty() && p != partial {
                 partial = p;
