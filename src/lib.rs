@@ -31,3 +31,6 @@ pub mod whisper_rotor;
 /// Whisper-correct log-mel feature extractor (their filterbank, log10 norm,
 /// 30-s pad). Required for accuracy from the whisper-tiny.en weights.
 pub mod whisper_mel;
+
+/// Whisper byte-level BPE detokenizer (id stream → UTF-8 text).
+pub mod whisper_bpe;
