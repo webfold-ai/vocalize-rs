@@ -302,6 +302,136 @@ impl EncoderCache {
     }
 }
 
+/// Streaming subsampling state.
+///
+/// Holds every mel frame seen since session start; each call to
+/// `subsample_new` re-runs the subsampling stem on the full buffer and emits
+/// only the post-subsampling frames the caller hasn't seen yet. The 3 ×
+/// stride-2 stem with `pad=1` produces output length `floor((T - 1)/2) + 1`
+/// per stage. Right-boundary frames in the previous call are now seen with
+/// real (not zero-padded) right context — so the count of emittable frames
+/// per call accounts for that.
+///
+/// Cheap because the subsampling stem is cheap (~30 ms on the 110m) compared
+/// to the 17-block Conformer encoder. For very long sessions we'd want to
+/// trim the front of the mel buffer (keeping just enough left context for
+/// the leftmost still-emitting subsampled frame); for normal dictation it's
+/// fine to keep everything.
+pub struct SubsamplingCache {
+    /// Every mel frame the engine has ingested since reset.
+    pub mel_buffer: Vec<Vec<f32>>,
+    /// Number of post-subsampling frames already emitted to the encoder.
+    pub prev_emitted: usize,
+}
+
+impl SubsamplingCache {
+    pub fn new() -> Self {
+        Self {
+            mel_buffer: Vec::new(),
+            prev_emitted: 0,
+        }
+    }
+
+    /// Append `new_mel`, re-run subsampling on the full buffer, and return
+    /// the newly-produced post-subsampling frames. The subsampler is
+    /// deterministic, so frames in `out[..prev_emitted]` are stable across
+    /// calls — they just shift right as more audio arrives.
+    pub fn subsample_new(
+        &mut self,
+        model: &Parakeet,
+        new_mel: &[Vec<f32>],
+    ) -> Vec<Vec<f32>> {
+        self.mel_buffer.extend_from_slice(new_mel);
+        let post_sub = model.forward_subsampling_for_test(&self.mel_buffer);
+        // Right-boundary subsampled frames in the previous call were seen
+        // with zero right-pad; with new mel they would shift slightly. To
+        // keep the encoder cache consistent we re-emit only frames whose
+        // left context is fully resolved — i.e., not the last ~few frames
+        // unless this is the final chunk. We model that by re-emitting from
+        // prev_emitted but truncating new emissions by a margin (the kernel
+        // pad at each of 3 stride-2 stages = 1*4 + 2 + 1 = 7 mel-frames ≈ 1
+        // post-sub frame). For simplicity, the engine flushes that tail at
+        // finalize; mid-stream we hold back the last `boundary_margin` post-
+        // sub frames.
+        let total = post_sub.len();
+        let new_start = self.prev_emitted.min(total);
+        // Hold back the trailing post-sub frame so its right pad becomes real
+        // once the next chunk arrives.
+        let hold_back = 1usize;
+        let new_end = total.saturating_sub(hold_back);
+        if new_end <= new_start {
+            return Vec::new();
+        }
+        let emitted = post_sub[new_start..new_end].to_vec();
+        self.prev_emitted = new_end;
+        emitted
+    }
+
+    /// Final-flush: emit any held-back trailing frames (called at the end of
+    /// an utterance so the last few post-sub frames make it through).
+    pub fn flush(&mut self, model: &Parakeet) -> Vec<Vec<f32>> {
+        let post_sub = model.forward_subsampling_for_test(&self.mel_buffer);
+        let total = post_sub.len();
+        if total <= self.prev_emitted {
+            return Vec::new();
+        }
+        let out = post_sub[self.prev_emitted..].to_vec();
+        self.prev_emitted = total;
+        out
+    }
+
+    pub fn reset(&mut self) {
+        self.mel_buffer.clear();
+        self.prev_emitted = 0;
+    }
+}
+
+impl Default for SubsamplingCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Streaming TDT decoder state.
+///
+/// Carries the prediction-LSTM state `(h_stack, c_stack)` and the last
+/// emitted token across chunks. New encoder frames are processed
+/// frame-by-frame via `tdt_step_streaming`, which emits any tokens produced
+/// while consuming those frames.
+pub struct TdtStreamingState {
+    pub h_stack: Vec<Vec<f32>>,
+    pub c_stack: Vec<Vec<f32>>,
+    pub last_token: u32,
+    /// Frames the decoder has already consumed (i.e., t cursor across chunks).
+    pub frames_consumed: usize,
+    /// Remaining `skip` budget from the previous chunk's tail (we processed
+    /// fewer frames than the model wanted because the chunk ended).
+    pub pending_skip: usize,
+    // Scratch buffers (re-used across emit attempts; allocated once).
+    pred_t: Vec<f32>,
+    joint: Vec<f32>,
+    label_logits: Vec<f32>,
+    dur_logits: Vec<f32>,
+}
+
+impl TdtStreamingState {
+    pub fn new(cfg: &ParakeetConfig) -> Self {
+        let hidden = cfg.tdt_pred_hidden;
+        let n_cells = cfg.num_lstm_layers;
+        Self {
+            h_stack: (0..n_cells).map(|_| vec![0.0f32; hidden]).collect(),
+            c_stack: (0..n_cells).map(|_| vec![0.0f32; hidden]).collect(),
+            last_token: cfg.blank_id,
+            frames_consumed: 0,
+            pending_skip: 0,
+            pred_t: vec![0.0f32; cfg.tdt_joint_dim],
+            joint: vec![0.0f32; cfg.tdt_joint_dim],
+            label_logits: vec![0.0f32; cfg.vocab_size],
+            dur_logits: vec![0.0f32; cfg.tdt_n_durations.max(1)],
+        }
+    }
+}
+
 // ════════════════════════════════════════════════════════════════════════════
 // The full model
 // ════════════════════════════════════════════════════════════════════════════
@@ -1010,6 +1140,140 @@ pub fn tdt_greedy_decode(model: &Parakeet, enc: &[Vec<f32>]) -> Vec<u32> {
         }
     }
     out
+}
+
+/// Cache-aware streaming TDT decode step. Consumes `new_enc_chunk`
+/// (post-`tdt_joint.enc_proj` rows; the caller projects to save the work
+/// across calls) and emits any tokens the decoder produces while walking
+/// through them.
+///
+/// `state` carries the LSTM `(h_stack, c_stack)` + `last_token` + the
+/// cross-chunk `frames_consumed` cursor + any leftover `pending_skip` from
+/// the previous chunk's tail. The `is_final` flag tells the decoder it can
+/// emit blanks past the last frame (so the final `<eos>`-like emit lands).
+///
+/// Returns the newly-emitted token ids; callers concatenate them and
+/// detokenise.
+pub fn tdt_step_streaming(
+    model: &Parakeet,
+    enc_proj_new: &[Vec<f32>],
+    state: &mut TdtStreamingState,
+    is_final: bool,
+) -> Vec<u32> {
+    let cfg = &model.cfg;
+    let blank = cfg.blank_id;
+    let hidden = cfg.tdt_pred_hidden;
+    let joint_dim = cfg.tdt_joint_dim;
+    let n_cells = cfg.num_lstm_layers;
+    let mut emitted: Vec<u32> = Vec::new();
+
+    // We advance through enc_proj_new frame-by-frame, but the `t` cursor is
+    // global (state.frames_consumed). The new chunk's encoder-projected
+    // frame at index `i` corresponds to global frame `state.frames_consumed
+    // + i` (if no pending skip).  When skip > 0, we may need to advance
+    // past the boundary of the new chunk; we record any overshoot in
+    // state.pending_skip and pick it up on the next call.
+    let chunk_start = state.frames_consumed;
+    let chunk_len = enc_proj_new.len();
+
+    // Burn through any pending skip from the previous chunk first.
+    if state.pending_skip > 0 {
+        let burn = state.pending_skip.min(chunk_len);
+        state.pending_skip -= burn;
+        state.frames_consumed += burn;
+        if state.pending_skip > 0 {
+            // Still need more frames than we have; bail.
+            return emitted;
+        }
+    }
+
+    let mut t_local = state.frames_consumed - chunk_start;
+    while t_local < chunk_len {
+        let enc_t = &enc_proj_new[t_local];
+        let mut frame_advanced = false;
+        for _sym in 0..TDT_MAX_SYMBOLS_PER_STEP {
+            // Snapshot LSTM state for rollback on blank emit.
+            let h_save: Vec<Vec<f32>> = state.h_stack.iter().cloned().collect();
+            let c_save: Vec<Vec<f32>> = state.c_stack.iter().cloned().collect();
+
+            let embed_row = &model.tdt_pred.embed[(state.last_token as usize) * hidden
+                ..((state.last_token as usize) + 1) * hidden];
+            let mut input_owned: Option<Vec<f32>> = None;
+            for l in 0..n_cells {
+                let (h_l, _rest) = state.h_stack.split_at_mut(l + 1);
+                let h_curr = &mut h_l[l];
+                let c_curr = &mut state.c_stack[l];
+                let x_l: &[f32] = if l == 0 {
+                    embed_row
+                } else {
+                    input_owned.as_deref().unwrap()
+                };
+                lstm_cell_step(&model.tdt_pred.cells[l], x_l, h_curr, c_curr);
+                if l + 1 < n_cells {
+                    input_owned = Some(h_curr.clone());
+                }
+            }
+            let h_top = state.h_stack.last().unwrap();
+
+            model.tdt_joint.pred_proj.frame(h_top, &mut state.pred_t);
+            for k in 0..joint_dim {
+                let v = enc_t[k] + state.pred_t[k];
+                state.joint[k] = if v > 0.0 { v } else { 0.0 };
+            }
+            model.tdt_joint.label_proj.frame(&state.joint, &mut state.label_logits);
+            let skip = if let Some(dp) = &model.tdt_joint.duration_proj {
+                dp.frame(&state.joint, &mut state.dur_logits);
+                argmax(&state.dur_logits)
+            } else {
+                1
+            };
+
+            let token_id = argmax(&state.label_logits) as u32;
+
+            if token_id == blank {
+                // Roll back LSTM state.
+                for l in 0..n_cells {
+                    state.h_stack[l].copy_from_slice(&h_save[l]);
+                    state.c_stack[l].copy_from_slice(&c_save[l]);
+                }
+                let advance = skip.max(1);
+                let new_t = t_local + advance;
+                if new_t >= chunk_len && !is_final {
+                    // Bank the overshoot for the next chunk.
+                    state.pending_skip = new_t - chunk_len;
+                    state.frames_consumed = chunk_start + chunk_len;
+                    return emitted;
+                }
+                t_local = new_t;
+                state.frames_consumed = chunk_start + t_local.min(chunk_len);
+                frame_advanced = true;
+                break;
+            }
+
+            emitted.push(token_id);
+            state.last_token = token_id;
+
+            if skip > 0 {
+                let new_t = t_local + skip;
+                if new_t >= chunk_len && !is_final {
+                    state.pending_skip = new_t - chunk_len;
+                    state.frames_consumed = chunk_start + chunk_len;
+                    return emitted;
+                }
+                t_local = new_t;
+                state.frames_consumed = chunk_start + t_local.min(chunk_len);
+                frame_advanced = true;
+                break;
+            }
+        }
+
+        if !frame_advanced {
+            t_local += 1;
+            state.frames_consumed = chunk_start + t_local.min(chunk_len);
+        }
+    }
+    state.frames_consumed = chunk_start + chunk_len;
+    emitted
 }
 
 /// Single-cell LSTM forward step. Mirrors PyTorch `nn.LSTMCell` gate order:

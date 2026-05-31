@@ -350,6 +350,208 @@ impl SttEngine for WhisperRotorEngine {
     }
 }
 
+// ── parakeet frame-incremental streaming engine ──────────────────────────────
+
+/// **Frame-incremental** parakeet engine. Uses the cache-aware encoder
+/// substrate (`Parakeet::encode_chunked_post_sub`) + streaming TDT
+/// (`tdt_step_streaming`) so partial transcripts surface as audio arrives,
+/// not just at finalize.
+///
+/// Internal state per session:
+///   - audio_buf: leftover f32 samples (< 1 mel-hop = 10 ms at 16 kHz)
+///   - sub_cache: `SubsamplingCache` (mel buffer + emit cursor)
+///   - enc_cache: `EncoderCache` (per-block K/V + conv caches)
+///   - tdt_state: `TdtStreamingState` (h_stack, c_stack, last_token)
+///   - transcript: tokens emitted so far, detokenised into a String
+///
+/// **Quality caveat.** The 110m / 600m parakeet models were trained with
+/// full-attention encoding. Setting `att_context_left = usize::MAX` keeps
+/// all history, which matches batch on the leftmost frames but the
+/// rightmost frames in each chunk still see no future context — so each
+/// chunk-final frame's encoder output drifts from the batch encode of the
+/// same frame. The transcript is *recognisable but degraded* relative to
+/// batch.  For a NeMo streaming-trained variant (EOU/Nemotron) the
+/// substrate would match the model's training distribution and the
+/// regression would disappear.
+pub struct ParakeetStreamingEngine {
+    model: std::sync::Arc<crate::parakeet::Parakeet>,
+    vocab: crate::parakeet::ParakeetVocab,
+    /// Raw audio buffered until we have enough for a mel hop.
+    audio_buf: Vec<f32>,
+    /// Streaming sub-state — mel buffer + emit cursor.
+    sub_cache: crate::parakeet::SubsamplingCache,
+    /// Per-block K/V + conv caches.
+    enc_cache: crate::parakeet::EncoderCache,
+    /// LSTM state + cross-chunk decode cursor.
+    tdt_state: crate::parakeet::TdtStreamingState,
+    /// Detokenised transcript so far.
+    transcript: String,
+}
+
+impl ParakeetStreamingEngine {
+    pub fn load_from_dir(model_dir: &str) -> anyhow::Result<Self> {
+        Self::load_from_dir_with_config(model_dir, crate::parakeet::ParakeetConfig::TDT_CTC_110M)
+    }
+
+    pub fn load_from_dir_with_config(
+        model_dir: &str,
+        cfg: crate::parakeet::ParakeetConfig,
+    ) -> anyhow::Result<Self> {
+        Self::load_from_dir_with_context(model_dir, cfg, usize::MAX, 0)
+    }
+
+    /// Load with explicit attention context bounds.
+    /// - `att_left = usize::MAX` keeps all history (default; matches batch on
+    ///   the leftmost chunk).
+    /// - `att_right > 0` allows queries to attend `att_right` post-subsampling
+    ///   frames into the future, at the cost of `att_right * 80 ms` additional
+    ///   latency (post-subsampling frame rate is 12.5 Hz). NeMo's Nemotron
+    ///   streaming presets use 0 (80 ms latency), 1 (160 ms), 13 (1120 ms).
+    pub fn load_from_dir_with_context(
+        model_dir: &str,
+        cfg: crate::parakeet::ParakeetConfig,
+        att_left: usize,
+        att_right: usize,
+    ) -> anyhow::Result<Self> {
+        let model = std::sync::Arc::new(crate::parakeet::Parakeet::load_with_config(
+            &format!("{model_dir}/model.safetensors"),
+            cfg,
+        )?);
+        let vocab = crate::parakeet::ParakeetVocab::load(&format!("{model_dir}/vocab.txt"))?;
+        let enc_cache = crate::parakeet::EncoderCache::new(&model.cfg, att_left, att_right);
+        let tdt_state = crate::parakeet::TdtStreamingState::new(&model.cfg);
+        Ok(Self {
+            model,
+            vocab,
+            audio_buf: Vec::new(),
+            sub_cache: crate::parakeet::SubsamplingCache::new(),
+            enc_cache,
+            tdt_state,
+            transcript: String::new(),
+        })
+    }
+
+    /// Append a chunk of new post-subsampling encoder frames to the cache,
+    /// re-using `tdt_joint.enc_proj` once per chunk, then run streaming TDT.
+    /// Returns the newly-detokenised text suffix (delta from prior call).
+    fn process_post_sub(&mut self, new_post_sub: &[Vec<f32>], is_final: bool) -> String {
+        if new_post_sub.is_empty() && !is_final {
+            return String::new();
+        }
+        if !new_post_sub.is_empty() {
+            // Run the cache-aware Conformer encoder on the new post-sub
+            // frames; updates `self.enc_cache` in place.
+            let new_enc = self
+                .model
+                .encode_chunked_post_sub(new_post_sub, &mut self.enc_cache);
+            // Project to the joint network's encoder dim once per chunk.
+            let enc_proj = self.model.tdt_joint.enc_proj.apply(&new_enc);
+            // Streaming TDT decode over the new encoder-projected frames.
+            let new_tokens = crate::parakeet::tdt_step_streaming(
+                &self.model,
+                &enc_proj,
+                &mut self.tdt_state,
+                is_final,
+            );
+            // Detokenise the new tokens against the existing transcript so we
+            // get the correct space handling at the join. `decode` re-runs
+            // the whole sequence; for very long sessions we'd cache piece
+            // state — for now the cost is negligible at single-utterance
+            // lengths.
+            if !new_tokens.is_empty() {
+                let extended_text = {
+                    let mut combined: Vec<u32> = Vec::with_capacity(new_tokens.len());
+                    combined.extend(new_tokens.iter().copied());
+                    self.vocab.decode(&combined)
+                };
+                // Append; the streaming TDT doesn't repeat tokens it already
+                // emitted, so simple concat with a space when the prior
+                // transcript doesn't end in whitespace works for SentencePiece.
+                if !self.transcript.is_empty()
+                    && !self.transcript.ends_with(' ')
+                    && extended_text.starts_with(|c: char| !c.is_whitespace())
+                {
+                    self.transcript.push(' ');
+                }
+                self.transcript.push_str(&extended_text);
+                return extended_text;
+            }
+        }
+        String::new()
+    }
+}
+
+impl SttEngine for ParakeetStreamingEngine {
+    fn push_audio(&mut self, samples: &[f32]) -> String {
+        self.audio_buf.extend_from_slice(samples);
+        // Need at least one mel-hop (160 samples @ 16 kHz = 10 ms) plus the
+        // n_fft window context (400 samples) to make any new mel frames.
+        // Compute mel for the buffered audio; the mel front-end is
+        // deterministic so we re-run it on the whole audio buffer to keep
+        // window-boundary effects identical to the batch path.
+        const MIN_AUDIO_FOR_MEL: usize = 16_000 / 4; // 250 ms
+        if self.audio_buf.len() < MIN_AUDIO_FOR_MEL {
+            return self.transcript.clone();
+        }
+        // Compute mel on the current audio buffer. We use the streaming
+        // SubsamplingCache to track how many post-subsampling frames we've
+        // already pushed through the encoder.
+        let mel = crate::parakeet::parakeet_logmel(&self.audio_buf);
+        // The subsampling cache appends `mel` and emits any new post-sub
+        // frames whose left context is stable.
+        // To avoid double-appending mel frames, we drain the audio buffer
+        // and re-feed only the new mel rows since the prior emit. The
+        // simplest correct approach: each call replaces the mel_buffer in
+        // the SubsamplingCache with the full mel from the latest audio,
+        // then emits the delta.
+        let total_mel_before = self.sub_cache.mel_buffer.len();
+        let new_mel = if mel.len() > total_mel_before {
+            mel[total_mel_before..].to_vec()
+        } else {
+            Vec::new()
+        };
+        let new_post_sub = self.sub_cache.subsample_new(&self.model, &new_mel);
+        self.process_post_sub(&new_post_sub, false);
+        self.transcript.clone()
+    }
+
+    fn finalize(&mut self) -> String {
+        // Flush any remaining mel + post-sub frames + force the TDT to emit
+        // its tail.
+        if !self.audio_buf.is_empty() {
+            let mel = crate::parakeet::parakeet_logmel(&self.audio_buf);
+            let total_mel_before = self.sub_cache.mel_buffer.len();
+            let new_mel = if mel.len() > total_mel_before {
+                mel[total_mel_before..].to_vec()
+            } else {
+                Vec::new()
+            };
+            let new_post_sub = self.sub_cache.subsample_new(&self.model, &new_mel);
+            let _ = self.process_post_sub(&new_post_sub, false);
+        }
+        let tail = self.sub_cache.flush(&self.model);
+        let _ = self.process_post_sub(&tail, true);
+        let out = self.transcript.clone();
+        // Reset for next utterance.
+        self.audio_buf.clear();
+        self.sub_cache.reset();
+        self.enc_cache =
+            crate::parakeet::EncoderCache::new(&self.model.cfg, usize::MAX, 0);
+        self.tdt_state = crate::parakeet::TdtStreamingState::new(&self.model.cfg);
+        self.transcript.clear();
+        out
+    }
+
+    fn reset(&mut self) {
+        self.audio_buf.clear();
+        self.sub_cache.reset();
+        self.enc_cache =
+            crate::parakeet::EncoderCache::new(&self.model.cfg, usize::MAX, 0);
+        self.tdt_state = crate::parakeet::TdtStreamingState::new(&self.model.cfg);
+        self.transcript.clear();
+    }
+}
+
 // ── parakeet TDT-CTC-110M (CTC path) behind the SttEngine trait ─────────────
 
 /// Which parakeet decoder head to use.

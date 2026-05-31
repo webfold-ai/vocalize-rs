@@ -34,10 +34,25 @@ fn main() -> anyhow::Result<()> {
     //   110m     = parakeet-tdt_ctc-110m   (English, 80 mel, default)
     //   600m-en  = parakeet-rnnt-0.6b      (English, 80 mel, 24-layer, RNNT)
     //   600m-v3  = parakeet-tdt-0.6b-v3    (multilingual, 128 mel, 24-layer, TDT)
-    let use_parakeet = args.iter().any(|a| a == "--parakeet" || a == "--parakeet-ctc");
+    // --parakeet-streaming uses the frame-incremental ParakeetStreamingEngine
+    // (cache-aware encoder + streaming TDT). Quality is somewhat degraded on
+    // the 110m / 600m offline-trained weights vs --parakeet (batch) but
+    // partial transcripts surface as audio arrives. See docs/streaming-parakeet.md.
+    let use_parakeet_streaming = args.iter().any(|a| a == "--parakeet-streaming");
+    let use_parakeet = use_parakeet_streaming
+        || args.iter().any(|a| a == "--parakeet" || a == "--parakeet-ctc");
     let parakeet_use_ctc = args.iter().any(|a| a == "--parakeet-ctc");
     let parakeet_variant = arg_val("--parakeet-variant")
         .unwrap_or_else(|| "110m".to_string());
+    // Bound left attention context (post-subsampling frames; 12.5 Hz).
+    // Default unbounded — only meaningful for `--parakeet-streaming`. NeMo's
+    // streaming models use 70 (5.6 s). 0 = causal-1-step.
+    let parakeet_att_left: usize = arg_val("--parakeet-att-left")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(usize::MAX);
+    let parakeet_att_right: usize = arg_val("--parakeet-att-right")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
     let parakeet_dir = arg_val("--parakeet-dir").unwrap_or_else(|| {
         match parakeet_variant.as_str() {
             "600m-en" => "models/parakeet-rnnt-0.6b".to_string(),
@@ -58,7 +73,8 @@ fn main() -> anyhow::Result<()> {
     while i < args.len() {
         match args[i].as_str() {
             "--model" | "--stream-bench" | "--mic-chunk-ms" | "--whisper-dir"
-            | "--parakeet-dir" | "--parakeet-variant" => i += 2,
+            | "--parakeet-dir" | "--parakeet-variant"
+            | "--parakeet-att-left" | "--parakeet-att-right" => i += 2,
             a if a.starts_with("--") => i += 1,
             a => {
                 wav = Some(a.to_string());
@@ -84,7 +100,10 @@ fn main() -> anyhow::Result<()> {
         whisper_dir: String,
         parakeet_dir: String,
         parakeet_use_ctc: bool,
+        parakeet_streaming: bool,
         parakeet_variant: String,
+        parakeet_att_left: usize,
+        parakeet_att_right: usize,
         streaming: bool, // mic or stream-bench → streaming engine variant
         _phantom: std::marker::PhantomData<&'a ()>,
     }
@@ -108,6 +127,31 @@ fn main() -> anyhow::Result<()> {
             "600m-v3" => (ParakeetConfig::TDT_600M_V3, "parakeet-tdt-0.6b-v3"),
             "110m" | _ => (ParakeetConfig::TDT_CTC_110M, "parakeet-tdt-ctc-110m"),
         };
+        // Streaming mode short-circuits to ParakeetStreamingEngine. CTC is
+        // not yet wired in the streaming path; tell the user clearly.
+        if ctx.parakeet_streaming {
+            if ctx.parakeet_use_ctc {
+                anyhow::bail!("--parakeet-ctc + --parakeet-streaming is not supported (TDT only)");
+            }
+            println!(
+                "Model:  {label} (TDT, frame-incremental streaming, att_left={}, att_right={}) {}",
+                if ctx.parakeet_att_left == usize::MAX {
+                    "∞".to_string()
+                } else {
+                    ctx.parakeet_att_left.to_string()
+                },
+                ctx.parakeet_att_right,
+                ctx.parakeet_dir
+            );
+            return Ok(Box::new(
+                vocalize::engine::ParakeetStreamingEngine::load_from_dir_with_context(
+                    &ctx.parakeet_dir,
+                    cfg,
+                    ctx.parakeet_att_left,
+                    ctx.parakeet_att_right,
+                )?,
+            ) as Box<dyn SttEngine>);
+        }
         // Only the hybrid TDT-CTC 110m has a CTC head; pure TDT (600m-v3) and
         // pure RNNT (600m-en) configs do not. Catch the mismatch at engine
         // construction with a clear message.
@@ -163,7 +207,10 @@ fn main() -> anyhow::Result<()> {
         whisper_dir: whisper_dir.clone(),
         parakeet_dir: parakeet_dir.clone(),
         parakeet_use_ctc,
+        parakeet_streaming: use_parakeet_streaming,
         parakeet_variant: parakeet_variant.clone(),
+        parakeet_att_left,
+        parakeet_att_right,
         streaming: mic || stream_bench_ms.is_some(),
         _phantom: std::marker::PhantomData,
     };
