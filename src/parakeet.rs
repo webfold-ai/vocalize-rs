@@ -80,6 +80,12 @@ pub struct ParakeetConfig {
     /// also was trained with it (true in the base config) but apparently
     /// tolerates the mismatch better empirically.
     pub xscaling: bool,
+    /// **encoder_no_bias** — newer parakeet streaming/v2 models (Nemotron,
+    /// parakeet-tdt-0.6b-v2) train with `bias=False` on the encoder's
+    /// attention q/k/v/out_proj and FFN fc1/fc2 layers. When true, the
+    /// loader skips reading the corresponding `.bias` tensors and synthesises
+    /// zero biases (no inference-time difference vs reading a stored zero).
+    pub encoder_no_bias: bool,
 }
 
 impl ParakeetConfig {
@@ -105,6 +111,7 @@ impl ParakeetConfig {
         has_ctc: true,
         joint_prefix: "tdt_joint_",
         xscaling: true,
+        encoder_no_bias: false,
     };
 
     /// `nvidia/parakeet-tdt-0.6b-v2` — English TDT, **128-mel**, 600 M params.
@@ -132,6 +139,8 @@ impl ParakeetConfig {
         has_ctc: false,
         joint_prefix: "joint_",
         xscaling: true,
+        // v2 English TDT has no biases on encoder linear layers.
+        encoder_no_bias: true,
     };
 
     /// `nvidia/parakeet-tdt-0.6b-v3` — multilingual, 128-mel, 600 M params.
@@ -157,6 +166,7 @@ impl ParakeetConfig {
         has_ctc: false,
         joint_prefix: "joint_",
         xscaling: true,
+        encoder_no_bias: false,
     };
 
     /// `nvidia/parakeet-rnnt-0.6b` — English RNNT, 80-mel, 600 M params.
@@ -181,6 +191,7 @@ impl ParakeetConfig {
         has_ctc: false,
         joint_prefix: "joint_",
         xscaling: true,
+        encoder_no_bias: false,
     };
 
     /// Subsampling stem projection's input dimension:
@@ -676,21 +687,23 @@ fn load_ln(st: &SafeTensors, prefix: &str, d: usize) -> Result<Normalize> {
 }
 
 fn load_ffn(st: &SafeTensors, prefix: &str, cfg: &ParakeetConfig) -> Result<FfnBlock> {
+    let bias = !cfg.encoder_no_bias;
     Ok(FfnBlock {
         norm: load_ln(st, &format!("{prefix}.norm_"), cfg.d_model)?,
-        fc1: build_affine(st, &format!("{prefix}.fc1_"), cfg.d_model, cfg.ffn_dim, true)?,
-        fc2: build_affine(st, &format!("{prefix}.fc2_"), cfg.ffn_dim, cfg.d_model, true)?,
+        fc1: build_affine(st, &format!("{prefix}.fc1_"), cfg.d_model, cfg.ffn_dim, bias)?,
+        fc2: build_affine(st, &format!("{prefix}.fc2_"), cfg.ffn_dim, cfg.d_model, bias)?,
     })
 }
 
 fn load_attn(st: &SafeTensors, prefix: &str, cfg: &ParakeetConfig) -> Result<AttnBlock> {
     let d = cfg.d_model;
+    let bias = !cfg.encoder_no_bias;
     Ok(AttnBlock {
         norm: load_ln(st, &format!("{prefix}.norm_"), d)?,
-        q: build_affine(st, &format!("{prefix}.mha_.q_proj"), d, d, true)?,
-        k: build_affine(st, &format!("{prefix}.mha_.k_proj"), d, d, true)?,
-        v: build_affine(st, &format!("{prefix}.mha_.v_proj"), d, d, true)?,
-        o: build_affine(st, &format!("{prefix}.mha_.out_proj"), d, d, true)?,
+        q: build_affine(st, &format!("{prefix}.mha_.q_proj"), d, d, bias)?,
+        k: build_affine(st, &format!("{prefix}.mha_.k_proj"), d, d, bias)?,
+        v: build_affine(st, &format!("{prefix}.mha_.v_proj"), d, d, bias)?,
+        o: build_affine(st, &format!("{prefix}.mha_.out_proj"), d, d, bias)?,
         // pos_proj has no bias in NeMo's Conformer.
         pos_proj: build_affine(st, &format!("{prefix}.pos_proj_"), d, d, false)?,
         pos_bias_u: read_f32(st, &format!("{prefix}.pos_bias_u_"), &[cfg.n_heads, cfg.head_dim])?,
@@ -700,17 +713,23 @@ fn load_attn(st: &SafeTensors, prefix: &str, cfg: &ParakeetConfig) -> Result<Att
 
 fn load_conv(st: &SafeTensors, prefix: &str, cfg: &ParakeetConfig) -> Result<ConvBlock> {
     let d = cfg.d_model;
+    let bias = !cfg.encoder_no_bias;
+    let depthwise_b = if bias {
+        read_f32(st, &format!("{prefix}.depthwise_conv_.bias"), &[d])?
+    } else {
+        vec![0.0f32; d]
+    };
     Ok(ConvBlock {
         norm: load_ln(st, &format!("{prefix}.norm_"), d)?,
         // pointwise convs are Conv1d-1×1 → shape [out, in, 1]; treat as Affine.
-        pointwise1: build_affine_conv1d_1x1(st, &format!("{prefix}.pointwise_conv1_"), d, 2 * d, true)?,
+        pointwise1: build_affine_conv1d_1x1(st, &format!("{prefix}.pointwise_conv1_"), d, 2 * d, bias)?,
         depthwise_w: read_f32(st, &format!("{prefix}.depthwise_conv_.weight"), &[d, 1, cfg.conv_kernel])?,
-        depthwise_b: read_f32(st, &format!("{prefix}.depthwise_conv_.bias"), &[d])?,
+        depthwise_b,
         bn_w: read_f32(st, &format!("{prefix}.batch_norm_.weight"), &[d])?,
         bn_b: read_f32(st, &format!("{prefix}.batch_norm_.bias"), &[d])?,
         bn_running_mean: read_f32(st, &format!("{prefix}.batch_norm_.running_mean"), &[d])?,
         bn_running_var: read_f32(st, &format!("{prefix}.batch_norm_.running_var"), &[d])?,
-        pointwise2: build_affine_conv1d_1x1(st, &format!("{prefix}.pointwise_conv2_"), d, d, true)?,
+        pointwise2: build_affine_conv1d_1x1(st, &format!("{prefix}.pointwise_conv2_"), d, d, bias)?,
     })
 }
 
