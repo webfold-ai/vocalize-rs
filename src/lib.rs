@@ -52,3 +52,8 @@ pub mod vnni;
 /// (subsampling + 17 Conformer blocks with relpos MHA + conv module) + CTC
 /// greedy decode. TDT decoder pending.
 pub mod parakeet;
+
+/// Parakeet on GPU — cudarc + NVRTC-compiled CUDA kernels. Behind the
+/// `gpu` feature; default build stays pure-CPU.
+#[cfg(feature = "gpu")]
+pub mod parakeet_gpu;

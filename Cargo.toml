@@ -5,10 +5,21 @@ edition = "2021"
 description = "Local, real-time, pure-Rust speech-to-text dictation (CPU)"
 default-run = "vocalize"
 
+[features]
+default = []
+# Build parakeet's GPU forward path (cudarc + nvrtc-compiled kernels). The
+# CPU path is unchanged; `gpu` adds the parakeet_gpu module + a runtime
+# device handle.  Requires CUDA driver libraries at runtime (libcuda.so.1
+# + libnvrtc.so) but not the toolkit/headers — kernels are pure C with
+# software f16 conversion, compiled via NVRTC at startup.
+gpu = ["cudarc", "half"]
+
 [dependencies]
 realfft = "3"
 hound = "3.5"
 anyhow = "1"
+cudarc = { version = "0.13", default-features = false, features = ["cuda-12060", "driver", "nvrtc", "std", "f16"], optional = true }
+half = { version = "2", optional = true }
 # Sovereign sister-crate audio decode (FLAC/MP3/AAC), zero external deps, zero C.
 # WAV stays on hound. Replaces symphonia for the production STT data path: FLAC
 # (LibriSpeech), MP3 (CommonVoice), ADTS-AAC. transcode::flac is ~2.3× faster than
