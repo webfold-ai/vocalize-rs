@@ -727,36 +727,129 @@ impl WhisperRotor {
     }
 
     /// Transcribe an 80-mel log spectrogram → greedy token ids.  Uses the
-    /// **softmax** self-attention path (`decoder_logits`).
+    /// **softmax** self-attention path with a per-layer K/V memoization cache
+    /// (`decoder_step_cached`).  The cache stores each layer's projected K and
+    /// V row at the step they were emitted — appended once per autoregressive
+    /// step instead of re-projecting the whole prefix each call.  Math is
+    /// identical to `decoder_logits`; accuracy is identical; the win is purely
+    /// avoided redundant Affine projections.
     ///
-    /// We tried the φ-swap (linear-attention rotor recurrence) at
-    /// `decoder_step_linear` below — empirically it collapses tiny.en to a
-    /// single content token before EOT, reproducing the canonical
-    /// `[[reference-on-attention-rotor]]` warning verbatim: *"distill for exact
-    /// quality, don't operator-swap"*.  The φ=1+ELU kernel is a different
-    /// attention mechanism, not an approximation to softmax — using it on a
-    /// softmax-trained model without distillation/closed-form-fit loses too
-    /// much for tiny.en's narrow accuracy budget.  The step code stays in the
-    /// file as the starting point for the closed-form γ̂⇄W fit
-    /// (`[[project-platonic-su2-trainer]]`) which is the framework's canonical
-    /// recovery mechanism — that's separate work, gated on a calibration set.
+    /// φ-swap path (`decoder_step_linear`) is kept in the file as the substrate
+    /// for the closed-form γ̂⇄W fit per `[[project-platonic-su2-trainer]]`,
+    /// but production goes through the cached softmax — see
+    /// `[[feedback-phi-swap-breaks-pretrained]]`.
     pub fn transcribe_tokens(&self, mel: &[Vec<f32>], max_new_tokens: usize) -> Vec<u32> {
         use special_tokens::*;
         let enc = self.encode(mel);
         let cross = self.project_cross_kv(&enc);
-        let mut tokens: Vec<u32> = vec![SOT, NO_TIMESTAMPS];
-        let prompt_len = tokens.len();
-        let cap = (prompt_len + max_new_tokens).min(self.cfg.max_target_positions);
+
+        // Per-layer K/V cache for self-attention.  Each layer starts empty;
+        // each call to `decoder_step_cached` appends one K row and one V row.
+        let mut kv = KvCache::new(self.cfg.n_decoder_layers);
+
+        // Prime the cache with SOT + NO_TIMESTAMPS, mirroring the prompt the
+        // forced-decoder layout expects.  Their logits feed the next step's argmax.
+        let prompt: [u32; 2] = [SOT, NO_TIMESTAMPS];
+        let mut last_logits = vec![0.0f32; self.cfg.vocab_size];
+        for (pos, &tok) in prompt.iter().enumerate() {
+            last_logits = self.decoder_step_cached(tok, pos, &mut kv, &cross);
+        }
+
+        let mut tokens: Vec<u32> = prompt.to_vec();
+        let cap = (prompt.len() + max_new_tokens).min(self.cfg.max_target_positions);
         while tokens.len() < cap {
-            let logits = self.decoder_logits(&tokens, &cross);
-            let last = logits.last().expect("non-empty logits");
-            let next = argmax(last);
+            let next = argmax(&last_logits);
             if next == EOT {
                 break;
             }
             tokens.push(next);
+            last_logits = self.decoder_step_cached(next, tokens.len() - 1, &mut kv, &cross);
         }
-        tokens[prompt_len..].to_vec()
+        tokens[prompt.len()..].to_vec()
+    }
+
+    /// One autoregressive step with the **softmax K/V memoization cache**.
+    /// Projects K and V for just the new row (single-row Affine call), appends
+    /// to `kv`, then runs softmax attention `(q_new) · K_cache^T / √d_h` with
+    /// `v_cache` as values.  Identical math to running `decoder_logits` on the
+    /// full prefix and reading the last row — saves the redundant work of
+    /// re-projecting positions `0..N-1` we already projected at earlier steps.
+    fn decoder_step_cached(
+        &self,
+        token: u32,
+        pos: usize,
+        kv: &mut KvCache,
+        cross: &CrossKV,
+    ) -> Vec<f32> {
+        let d = self.cfg.d_model;
+        let tok_row = &self.dec_tok_embed[(token as usize) * d..(token as usize + 1) * d];
+        let pos_row = &self.dec_pos_embed[pos * d..(pos + 1) * d];
+        let mut x: Vec<f32> = tok_row.iter().zip(pos_row).map(|(a, b)| a + b).collect();
+
+        for (li, layer) in self.dec_layers.iter().enumerate() {
+            // ── causal self-attn with K/V cache ──
+            // The LN'd row is the input to all three of Q, K, V projections.
+            // K_new and V_new get appended to the cache; Q is consumed inline
+            // by `cross_attn_row` (which is the cached one-Q-row attention
+            // primitive — identical kernel as cross-attn, different cache).
+            let h_ln = apply_ln_row(&layer.self_attn_ln, &x);
+            let k_new = layer
+                .self_attn
+                .k
+                .apply(&[h_ln.clone()])
+                .into_iter()
+                .next()
+                .expect("single-row k proj");
+            let v_new = layer
+                .self_attn
+                .v
+                .apply(&[h_ln.clone()])
+                .into_iter()
+                .next()
+                .expect("single-row v proj");
+            kv.k[li].push(k_new);
+            kv.v[li].push(v_new);
+            // Self-attn: one Q row against the cached K, V (positions 0..=pos).
+            // Causal masking is implicit — the cache contains only positions
+            // emitted up to and including this step.
+            let h_attn = cross_attn_row(&layer.self_attn, &h_ln, &kv.k[li], &kv.v[li]);
+            for (a, b) in x.iter_mut().zip(h_attn) {
+                *a += b;
+            }
+
+            // ── cross-attn (one Q row, encoder K/V cached upstream) ──
+            let h_ln = apply_ln_row(&layer.encoder_attn_ln, &x);
+            let h_cross =
+                cross_attn_row(&layer.encoder_attn, &h_ln, &cross.k[li], &cross.v[li]);
+            for (a, b) in x.iter_mut().zip(h_cross) {
+                *a += b;
+            }
+
+            // ── MLP ──
+            let h_ln = apply_ln_row(&layer.final_ln, &x);
+            let h_mlp = mlp_row(&layer.mlp, &h_ln);
+            for (a, b) in x.iter_mut().zip(h_mlp) {
+                *a += b;
+            }
+        }
+
+        // Final LN + tied output projection, parallel over vocab.  Last
+        // position only — there IS no other position to project from at this
+        // step.
+        let x_norm = apply_ln_row(&self.dec_final_ln, &x);
+        let vocab = self.cfg.vocab_size;
+        use rayon::prelude::*;
+        (0..vocab)
+            .into_par_iter()
+            .map(|v| {
+                let row = &self.dec_tok_embed[v * d..(v + 1) * d];
+                let mut s = 0.0f32;
+                for j in 0..d {
+                    s += x_norm[j] * row[j];
+                }
+                s
+            })
+            .collect()
     }
 
     /// One autoregressive step of the decoder using **linear-attention
@@ -826,6 +919,32 @@ impl WhisperRotor {
 // self-attention.  The grade-0 product kernel makes softmax(QK^T)V factor into
 // a running state (S, z) so each step is constant work in N.
 // ════════════════════════════════════════════════════════════════════════════
+
+/// Per-layer K/V memoization cache for decoder self-attention.  Identical math
+/// to running the softmax decoder over the whole prefix each step; this cache
+/// just records each step's K and V row projections so the next step skips
+/// re-projecting them.
+///
+/// NOT to be confused with legacy "KV cache as infrastructure" — this is pure
+/// memoization of the `attn.k.apply(h_ln)` / `attn.v.apply(h_ln)` results
+/// across calls, sized `n_layers × N × d_model` and grown by one row per step.
+/// The operator (softmax MHA) is unchanged; only the work-per-step changes
+/// from O(N · projections) to O(1 · projections + N · attn-score).
+struct KvCache {
+    /// Per layer: list of K rows, each `[d_model]`, indexed by step / position.
+    k: Vec<Vec<Vec<f32>>>,
+    /// Per layer: list of V rows, same layout.
+    v: Vec<Vec<Vec<f32>>>,
+}
+
+impl KvCache {
+    fn new(n_layers: usize) -> Self {
+        Self {
+            k: vec![Vec::new(); n_layers],
+            v: vec![Vec::new(); n_layers],
+        }
+    }
+}
 
 /// Per-layer linear-attention state — one fixed-size `(S, z)` pair per head.
 /// `S[h]` is the outer-product accumulator `Σ_{s≤t} φ(K_s) ⊗ V_s` flattened
