@@ -451,6 +451,90 @@ fn gelu(mut x: Vec<Vec<f32>>) -> Vec<Vec<f32>> {
     x
 }
 
+// ── f32 SIMD helpers for attention hot loops ────────────────────────────────
+//
+// Encoder softmax-attention spends its T² inner loop in two operations: a
+// `head_dim`-wide dot product `q · k_s` for each timestep pair, and a
+// `head_dim`-wide axpy `out += w · v_s` for the weighted sum.  head_dim is 64
+// for whisper-tiny.en — exactly 8 AVX2 f32 lanes — so the SIMD form is one
+// `_mm256_loadu_ps` + `_mm256_fmadd_ps` per chunk, four chunks, scalar tail.
+
+/// `Σ_i a[i] · b[i]` for `n` f32 elements.  AVX2+FMA fast path, scalar fallback.
+#[inline]
+fn dot_f32(a: &[f32], b: &[f32], n: usize) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            // SAFETY: feature-detected; both slices have length ≥ n.
+            return unsafe { dot_f32_avx2(a.as_ptr(), b.as_ptr(), n) };
+        }
+    }
+    let mut s = 0.0f32;
+    for i in 0..n {
+        s += a[i] * b[i];
+    }
+    s
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_f32_avx2(a: *const f32, b: *const f32, n: usize) -> f32 {
+    use std::arch::x86_64::*;
+    let mut acc = _mm256_setzero_ps();
+    let n8 = n & !7;
+    let mut i = 0usize;
+    while i < n8 {
+        let av = _mm256_loadu_ps(a.add(i));
+        let bv = _mm256_loadu_ps(b.add(i));
+        acc = _mm256_fmadd_ps(av, bv, acc);
+        i += 8;
+    }
+    let mut buf = [0.0f32; 8];
+    _mm256_storeu_ps(buf.as_mut_ptr(), acc);
+    let mut s: f32 = buf.iter().sum();
+    while i < n {
+        s += *a.add(i) * *b.add(i);
+        i += 1;
+    }
+    s
+}
+
+/// `out[i] += w · v[i]` for `n` f32 elements.  AVX2+FMA fast path, scalar fallback.
+#[inline]
+fn axpy_f32(w: f32, v: &[f32], out: &mut [f32], n: usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            // SAFETY: feature-detected; both slices have length ≥ n.
+            unsafe { axpy_f32_avx2(w, v.as_ptr(), out.as_mut_ptr(), n) }
+            return;
+        }
+    }
+    for i in 0..n {
+        out[i] += w * v[i];
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn axpy_f32_avx2(w: f32, v: *const f32, out: *mut f32, n: usize) {
+    use std::arch::x86_64::*;
+    let wv = _mm256_set1_ps(w);
+    let n8 = n & !7;
+    let mut i = 0usize;
+    while i < n8 {
+        let vv = _mm256_loadu_ps(v.add(i));
+        let ov = _mm256_loadu_ps(out.add(i));
+        let new = _mm256_fmadd_ps(wv, vv, ov);
+        _mm256_storeu_ps(out.add(i), new);
+        i += 8;
+    }
+    while i < n {
+        *out.add(i) += w * *v.add(i);
+        i += 1;
+    }
+}
+
 // ── softmax multi-head attention ─────────────────────────────────────────────
 
 /// Standard scaled-dot-product multi-head attention.
@@ -483,6 +567,7 @@ fn softmax_attn(attn: &AttnHeads, x: &[Vec<f32>], causal: bool) -> Vec<Vec<f32>>
             let qi = &q[ti][off..off + head_dim];
             let mut max_score = f32::NEG_INFINITY;
             // Compute raw scores QK^T scaled, applying causal mask if requested.
+            // SIMD dot product per head_dim (=64) — exactly 8 AVX2 lanes × 8 FMAs.
             let causal_end = if causal { ti + 1 } else { t };
             for ks in 0..t {
                 if causal && ks >= causal_end {
@@ -490,11 +575,7 @@ fn softmax_attn(attn: &AttnHeads, x: &[Vec<f32>], causal: bool) -> Vec<Vec<f32>>
                     continue;
                 }
                 let ks_vec = &k[ks][off..off + head_dim];
-                let mut s = 0.0f32;
-                for j in 0..head_dim {
-                    s += qi[j] * ks_vec[j];
-                }
-                s *= scale;
+                let s = dot_f32(qi, ks_vec, head_dim) * scale;
                 scores[ks] = s;
                 if s > max_score {
                     max_score = s;
@@ -511,7 +592,7 @@ fn softmax_attn(attn: &AttnHeads, x: &[Vec<f32>], causal: bool) -> Vec<Vec<f32>>
                 }
             }
             let inv = if sum > 0.0 { 1.0 / sum } else { 0.0 };
-            // weighted-sum of V_h
+            // weighted-sum of V_h via axpy — same 8-lane AVX2+FMA pattern.
             let o_ti = &mut o[ti][off..off + head_dim];
             for ks in 0..t {
                 let w = scores[ks] * inv;
@@ -519,9 +600,7 @@ fn softmax_attn(attn: &AttnHeads, x: &[Vec<f32>], causal: bool) -> Vec<Vec<f32>>
                     continue;
                 }
                 let v_ks = &v[ks][off..off + head_dim];
-                for j in 0..head_dim {
-                    o_ti[j] += w * v_ks[j];
-                }
+                axpy_f32(w, v_ks, o_ti, head_dim);
             }
         }
     }
@@ -1084,11 +1163,7 @@ fn cross_attn_row(
         let mut mx = f32::NEG_INFINITY;
         for ks in 0..t_enc {
             let kv = &k_enc[ks][off..off + head_dim];
-            let mut s = 0.0f32;
-            for j in 0..head_dim {
-                s += q_h[j] * kv[j];
-            }
-            s *= scale;
+            let s = dot_f32(q_h, kv, head_dim) * scale;
             scores[ks] = s;
             if s > mx {
                 mx = s;
@@ -1104,9 +1179,7 @@ fn cross_attn_row(
         for ks in 0..t_enc {
             let w = scores[ks] * inv;
             let vv = &v_enc[ks][off..off + head_dim];
-            for j in 0..head_dim {
-                o_h[j] += w * vv[j];
-            }
+            axpy_f32(w, vv, o_h, head_dim);
         }
     }
     let out_seq = attn.o.apply(&[out]);
