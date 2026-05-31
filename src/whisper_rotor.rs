@@ -726,24 +726,29 @@ impl WhisperRotor {
         vec![last_logits]
     }
 
-    /// Transcribe an 80-mel log spectrogram → greedy token ids.  Returns the
-    /// generated tokens **after** the prompt (i.e. without `SOT` / no-timestamps),
-    /// stopping at `EOT` or `max_new_tokens`, whichever comes first.  The caller
-    /// detokenises (BPE — separate commit) to get the text.
+    /// Transcribe an 80-mel log spectrogram → greedy token ids.  Uses the
+    /// **softmax** self-attention path (`decoder_logits`).
+    ///
+    /// We tried the φ-swap (linear-attention rotor recurrence) at
+    /// `decoder_step_linear` below — empirically it collapses tiny.en to a
+    /// single content token before EOT, reproducing the canonical
+    /// `[[reference-on-attention-rotor]]` warning verbatim: *"distill for exact
+    /// quality, don't operator-swap"*.  The φ=1+ELU kernel is a different
+    /// attention mechanism, not an approximation to softmax — using it on a
+    /// softmax-trained model without distillation/closed-form-fit loses too
+    /// much for tiny.en's narrow accuracy budget.  The step code stays in the
+    /// file as the starting point for the closed-form γ̂⇄W fit
+    /// (`[[project-platonic-su2-trainer]]`) which is the framework's canonical
+    /// recovery mechanism — that's separate work, gated on a calibration set.
     pub fn transcribe_tokens(&self, mel: &[Vec<f32>], max_new_tokens: usize) -> Vec<u32> {
         use special_tokens::*;
         let enc = self.encode(mel);
         let cross = self.project_cross_kv(&enc);
-        // Whisper's English-only prompt: [SOT, NO_TIMESTAMPS].  `forced_decoder_ids
-        // = [[1, 50362]]` in config.json — pos 0 is SOT, pos 1 is forced to 50362.
         let mut tokens: Vec<u32> = vec![SOT, NO_TIMESTAMPS];
         let prompt_len = tokens.len();
         let cap = (prompt_len + max_new_tokens).min(self.cfg.max_target_positions);
         while tokens.len() < cap {
             let logits = self.decoder_logits(&tokens, &cross);
-            // Greedy argmax at the last position.  No begin/end suppression for
-            // v1 — tiny.en's English-only vocab is well-formed, and the
-            // suppress_tokens list is a polish concern not a correctness one.
             let last = logits.last().expect("non-empty logits");
             let next = argmax(last);
             if next == EOT {
@@ -753,6 +758,256 @@ impl WhisperRotor {
         }
         tokens[prompt_len..].to_vec()
     }
+
+    /// One autoregressive step of the decoder using **linear-attention
+    /// recurrence** for causal self-attn — the φ-kernel collapse from
+    /// `[[reference-on-attention-rotor]]`.  Mutates `states[layer]` to absorb
+    /// the new token's K/V; cross-attn reuses the encoder K/V cached in
+    /// `cross`.  Returns logits over the full vocab for the position *after*
+    /// the token at `pos` (i.e., the next-token prediction).
+    ///
+    /// Constant work per call regardless of prior context length — that's the
+    /// point of the swap.
+    fn decoder_step_linear(
+        &self,
+        token: u32,
+        pos: usize,
+        states: &mut [LinearAttnState],
+        cross: &CrossKV,
+    ) -> Vec<f32> {
+        let d = self.cfg.d_model;
+        // Token embedding + learned position embedding for this single step.
+        let tok_row = &self.dec_tok_embed[(token as usize) * d..(token as usize + 1) * d];
+        let pos_row = &self.dec_pos_embed[pos * d..(pos + 1) * d];
+        let mut x: Vec<f32> = tok_row.iter().zip(pos_row).map(|(a, b)| a + b).collect();
+
+        for (li, layer) in self.dec_layers.iter().enumerate() {
+            // ── causal self-attn via linear-attention rotor recurrence ──
+            let h_ln = apply_ln_row(&layer.self_attn_ln, &x);
+            let h_attn = linear_causal_attn_step(&layer.self_attn, &h_ln, &mut states[li]);
+            for (a, b) in x.iter_mut().zip(h_attn) {
+                *a += b;
+            }
+            // ── cross-attn (one Q row, full encoder K/V cache) ──
+            let h_ln = apply_ln_row(&layer.encoder_attn_ln, &x);
+            let h_cross =
+                cross_attn_row(&layer.encoder_attn, &h_ln, &cross.k[li], &cross.v[li]);
+            for (a, b) in x.iter_mut().zip(h_cross) {
+                *a += b;
+            }
+            // ── MLP ──
+            let h_ln = apply_ln_row(&layer.final_ln, &x);
+            let h_mlp = mlp_row(&layer.mlp, &h_ln);
+            for (a, b) in x.iter_mut().zip(h_mlp) {
+                *a += b;
+            }
+        }
+
+        // Final LN over the single decoder hidden, then tied output projection.
+        let x_norm = apply_ln_row(&self.dec_final_ln, &x);
+        let vocab = self.cfg.vocab_size;
+        use rayon::prelude::*;
+        (0..vocab)
+            .into_par_iter()
+            .map(|v| {
+                let row = &self.dec_tok_embed[v * d..(v + 1) * d];
+                let mut s = 0.0f32;
+                for j in 0..d {
+                    s += x_norm[j] * row[j];
+                }
+                s
+            })
+            .collect()
+    }
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// Linear-attention (rotor) primitives — replace the KV cache for causal
+// self-attention.  The grade-0 product kernel makes softmax(QK^T)V factor into
+// a running state (S, z) so each step is constant work in N.
+// ════════════════════════════════════════════════════════════════════════════
+
+/// Per-layer linear-attention state — one fixed-size `(S, z)` pair per head.
+/// `S[h]` is the outer-product accumulator `Σ_{s≤t} φ(K_s) ⊗ V_s` flattened
+/// `[head_dim × head_dim]` row-major; `z[h]` is the normaliser `Σ_{s≤t} φ(K_s)`.
+/// Both update incrementally on each step — that's the "cache" in the
+/// recurrence form, collapsed into fixed-size operators.
+struct LinearAttnState {
+    s: Vec<Vec<f32>>, // n_heads × (head_dim · head_dim)
+    z: Vec<Vec<f32>>, // n_heads × head_dim
+    head_dim: usize,
+}
+
+impl LinearAttnState {
+    fn new(n_heads: usize, head_dim: usize) -> Self {
+        Self {
+            s: vec![vec![0.0f32; head_dim * head_dim]; n_heads],
+            z: vec![vec![0.0f32; head_dim]; n_heads],
+            head_dim,
+        }
+    }
+}
+
+/// φ(x) = 1 + ELU(x) — the deterministic, positive feature map from Linear
+/// Transformers (Katharopoulos 2020).  Used in the SAM-ViT rotor reexpression
+/// (`[[reference-on-attention-rotor]]`).  Positive on all of ℝ:
+///   x ≥ 0  → 1 + x
+///   x < 0  → exp(x)         (since 1 + ELU(x) = 1 + e^x − 1 = e^x)
+#[inline]
+fn phi(x: f32) -> f32 {
+    if x >= 0.0 {
+        1.0 + x
+    } else {
+        x.exp()
+    }
+}
+
+/// One step of causal self-attention in the rotor (linear-attention) form.
+/// Updates `state` with the new token's φ(K)⊗V contribution, then computes the
+/// output as `(φ(Q) · S) / (φ(Q) · z + ε)` per head, finally projects through
+/// `attn.o`.  Constant work in the prior context length.
+///
+/// Q/K/V are produced from the same matrices whisper learned — the recurrence
+/// only changes the aggregation form, the weights stay bit-identical (modulo
+/// the INT8 symmetric quant they share with the softmax path).
+fn linear_causal_attn_step(
+    attn: &AttnHeads,
+    x_row: &[f32],
+    state: &mut LinearAttnState,
+) -> Vec<f32> {
+    let n_heads = attn.n_heads;
+    let head_dim = attn.head_dim;
+    let d = n_heads * head_dim;
+
+    // Project Q, K, V using the existing Affine INT8 hot path (single-row
+    // wrap to reuse the `apply` SIMD code).
+    let xrow_vec = vec![x_row.to_vec()];
+    let q_seq = attn.q.apply(&xrow_vec);
+    let k_seq = attn.k.apply(&xrow_vec);
+    let v_seq = attn.v.apply(&xrow_vec);
+    let q = &q_seq[0];
+    let k = &k_seq[0];
+    let v = &v_seq[0];
+
+    let mut out = vec![0.0f32; d];
+    for h in 0..n_heads {
+        let off = h * head_dim;
+        let q_h = &q[off..off + head_dim];
+        let k_h = &k[off..off + head_dim];
+        let v_h = &v[off..off + head_dim];
+
+        // Canonical linear-attention form (Katharopoulos 2020): no scaling on
+        // Q or K before φ.  The kernel sim(q,k) = φ(q)·φ(k) IS the attention,
+        // not an approximation to softmax — the 1/√d_h scale only matters for
+        // softmax's exp argument, which the rotor recurrence skips entirely.
+        let phi_q: Vec<f32> = q_h.iter().map(|&x| phi(x)).collect();
+        let phi_k: Vec<f32> = k_h.iter().map(|&x| phi(x)).collect();
+
+        let s_h = &mut state.s[h];
+        let z_h = &mut state.z[h];
+
+        // Update state: S += φ(K) ⊗ V,  z += φ(K).
+        for i in 0..head_dim {
+            z_h[i] += phi_k[i];
+            let s_row = &mut s_h[i * head_dim..(i + 1) * head_dim];
+            let scale_i = phi_k[i];
+            for j in 0..head_dim {
+                s_row[j] += scale_i * v_h[j];
+            }
+        }
+
+        // Compute output: numer[j] = Σ_i φ(Q)[i] · S[i,j],  denom = Σ_i φ(Q)[i] · z[i].
+        let mut denom = 0.0f32;
+        for i in 0..head_dim {
+            denom += phi_q[i] * z_h[i];
+        }
+        // 1e-6 floor: φ outputs are non-negative but S/z can both be near-zero
+        // at the very first step; this prevents 0/0 NaN on the SOT token.
+        let inv = if denom > 1e-6 { 1.0 / denom } else { 0.0 };
+        let o_h = &mut out[off..off + head_dim];
+        for j in 0..head_dim {
+            let mut s = 0.0f32;
+            for i in 0..head_dim {
+                s += phi_q[i] * s_h[i * head_dim + j];
+            }
+            o_h[j] = s * inv;
+        }
+    }
+
+    // Output projection.
+    let out_seq = attn.o.apply(&[out]);
+    out_seq.into_iter().next().expect("single-row projection")
+}
+
+/// Cross-attention with a single decoder query row against the pre-projected
+/// encoder K/V cache.  Mirror of `cross_attn_with_cache` but specialised to one
+/// row — used by the step-mode decoder.
+fn cross_attn_row(
+    attn: &AttnHeads,
+    q_input: &[f32],
+    k_enc: &[Vec<f32>],
+    v_enc: &[Vec<f32>],
+) -> Vec<f32> {
+    let n_heads = attn.n_heads;
+    let head_dim = attn.head_dim;
+    let d = n_heads * head_dim;
+    let scale = (head_dim as f32).sqrt().recip();
+    let t_enc = k_enc.len();
+
+    let q_seq = attn.q.apply(&[q_input.to_vec()]);
+    let q = &q_seq[0];
+
+    let mut out = vec![0.0f32; d];
+    let mut scores = vec![0.0f32; t_enc];
+    for h in 0..n_heads {
+        let off = h * head_dim;
+        let q_h = &q[off..off + head_dim];
+        let mut mx = f32::NEG_INFINITY;
+        for ks in 0..t_enc {
+            let kv = &k_enc[ks][off..off + head_dim];
+            let mut s = 0.0f32;
+            for j in 0..head_dim {
+                s += q_h[j] * kv[j];
+            }
+            s *= scale;
+            scores[ks] = s;
+            if s > mx {
+                mx = s;
+            }
+        }
+        let mut sum = 0.0f32;
+        for sk in scores.iter_mut() {
+            *sk = (*sk - mx).exp();
+            sum += *sk;
+        }
+        let inv = if sum > 0.0 { 1.0 / sum } else { 0.0 };
+        let o_h = &mut out[off..off + head_dim];
+        for ks in 0..t_enc {
+            let w = scores[ks] * inv;
+            let vv = &v_enc[ks][off..off + head_dim];
+            for j in 0..head_dim {
+                o_h[j] += w * vv[j];
+            }
+        }
+    }
+    let out_seq = attn.o.apply(&[out]);
+    out_seq.into_iter().next().expect("single-row projection")
+}
+
+/// Apply Normalize to a single row.  The wrapping cost is one Vec alloc; we
+/// reuse the existing `Normalize::apply` SIMD code rather than maintain a
+/// row-specialised version.
+fn apply_ln_row(ln: &crate::model::Normalize, x: &[f32]) -> Vec<f32> {
+    let out = ln.apply(&[x.to_vec()]);
+    out.into_iter().next().expect("single-row LN")
+}
+
+/// MLP on a single row.  Same trick: wrap, call the shared SIMD apply, unwrap.
+fn mlp_row(mlp: &Mlp, x: &[f32]) -> Vec<f32> {
+    let h = mlp.fc1.apply(&[x.to_vec()]);
+    let h = gelu(h);
+    let out = mlp.fc2.apply(&h);
+    out.into_iter().next().expect("single-row mlp")
 }
 
 impl WhisperRotor {
