@@ -91,6 +91,7 @@ TOOLS=(
     vocalize-rs
     vocalize-rs-parakeet
     vocalize-rs-parakeet-ctc
+    vocalize-rs-parakeet-streaming
     whisper.cpp
     candle
     faster-whisper
