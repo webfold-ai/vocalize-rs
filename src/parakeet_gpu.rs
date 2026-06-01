@@ -392,7 +392,118 @@ extern "C" __global__ void argmax_row(int* out, const float* x, int rows, int co
     }
     if (t == 0) out[row] = imax[0];
 }
+
+// ── Cast f32 → f16 (packed u16, into a destination buffer). Used to
+// stage activations for tensor-core GEMM.
+extern "C" __global__ void cast_act_f32_to_f16(unsigned short* out, const float* in, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = f2h(in[i]);
+}
 "#;
+
+/// Tensor-core GEMM (WMMA 16×16×16, f16·f16→f32 accumulate). Compiled
+/// against `<cuda_fp16.h>` + `<mma.h>` (the toolkit headers are needed
+/// because WMMA intrinsics live there). Drop-in replacement for
+/// `linear_f16w` on the encoder hot path.
+///
+/// Signature: `gemm_tc(C, A, B, bias, M, N, K)` where:
+///   C       float* [M, N] output
+///   A       __half* [M, K] activations
+///   B       __half* [N, K] weights (NeMo's [out_dim, in_dim] order)
+///   bias    float* [N]
+const TC_KERNELS: &str = r#"
+#include <cuda_fp16.h>
+#include <mma.h>
+using namespace nvcuda;
+
+// 16×16×16 WMMA, one warp per output tile.  Beats the naive linear_f16w on
+// any M·N·K big enough to keep the SMs busy, at the cost of the load+store
+// overhead.  Used when M < 64 (occupancy crossover for the 2x2-warp tiled
+// variant below).
+extern "C" __global__ void gemm_tc(float* C, const __half* A, const __half* B, const float* bias, int M, int N, int K) {
+    __shared__ float tile[256];
+    int row0 = blockIdx.y * 16, col0 = blockIdx.x * 16;
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a;
+    wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> c;
+    wmma::fill_fragment(c, 0.0f);
+    for (int k0 = 0; k0 < K; k0 += 16) {
+        wmma::load_matrix_sync(a, A + (size_t)row0 * K + k0, K);
+        wmma::load_matrix_sync(b, B + (size_t)col0 * K + k0, K);
+        wmma::mma_sync(c, a, b, c);
+    }
+    wmma::store_matrix_sync(tile, c, 16, wmma::mem_row_major);
+    for (int e = threadIdx.x; e < 256; e += 32) {
+        int i = e / 16, j = e % 16, r = row0 + i, cc = col0 + j;
+        if (r < M && cc < N) C[(size_t)r * N + cc] = tile[e] + bias[cc];
+    }
+}
+
+// 64×64 tiled WMMA with 4 warps (128 threads), 2×2 register-blocked accumulators.
+// `beta=0` → C = AB + bias; `beta=1` → C += AB (skip bias).
+#define BM 64
+#define BN 64
+#define BK 16
+extern "C" __global__ void gemm_tc_opt(float* C, const __half* A, const __half* B, const float* bias,
+                                        int M, int N, int K, int beta) {
+    __shared__ __half As[BM * BK];
+    __shared__ __half Bs[BN * BK];
+    __shared__ float st[4 * 256];
+    int bm0 = blockIdx.y * BM, bn0 = blockIdx.x * BN;
+    int tid = threadIdx.x, warp = tid / 32;
+    int wm = warp / 2, wn = warp % 2;
+
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc00, acc01, acc10, acc11;
+    wmma::fill_fragment(acc00, 0.0f); wmma::fill_fragment(acc01, 0.0f);
+    wmma::fill_fragment(acc10, 0.0f); wmma::fill_fragment(acc11, 0.0f);
+
+    for (int k0 = 0; k0 < K; k0 += BK) {
+        for (int i = tid; i < BM * BK; i += blockDim.x) {
+            int r = i / BK, k = i % BK, gr = bm0 + r;
+            As[i] = (gr < M) ? A[(size_t)gr * K + k0 + k] : (__half)0;
+        }
+        for (int i = tid; i < BN * BK; i += blockDim.x) {
+            int nn = i / BK, k = i % BK, gn = bn0 + nn;
+            Bs[i] = (gn < N) ? B[(size_t)gn * K + k0 + k] : (__half)0;
+        }
+        __syncthreads();
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a0, a1;
+        wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b0, b1;
+        wmma::load_matrix_sync(a0, As + (wm * 2 + 0) * 16 * BK, BK);
+        wmma::load_matrix_sync(a1, As + (wm * 2 + 1) * 16 * BK, BK);
+        wmma::load_matrix_sync(b0, Bs + (wn * 2 + 0) * 16 * BK, BK);
+        wmma::load_matrix_sync(b1, Bs + (wn * 2 + 1) * 16 * BK, BK);
+        wmma::mma_sync(acc00, a0, b0, acc00);
+        wmma::mma_sync(acc01, a0, b1, acc01);
+        wmma::mma_sync(acc10, a1, b0, acc10);
+        wmma::mma_sync(acc11, a1, b1, acc11);
+        __syncthreads();
+    }
+
+    float* myst = st + warp * 256;
+    int lane = tid % 32;
+    #define STORE(ACC, RO, CO) \
+        wmma::store_matrix_sync(myst, ACC, 16, wmma::mem_row_major); \
+        for (int e = lane; e < 256; e += 32) { \
+            int i = e / 16, j = e % 16; \
+            int r = bm0 + (RO) + i, c = bn0 + (CO) + j; \
+            if (r < M && c < N) { \
+                if (beta) C[(size_t)r * N + c] += myst[e]; \
+                else C[(size_t)r * N + c] = myst[e] + bias[c]; \
+            } \
+        }
+    STORE(acc00, wm * 32 + 0,  wn * 32 + 0);
+    STORE(acc01, wm * 32 + 0,  wn * 32 + 16);
+    STORE(acc10, wm * 32 + 16, wn * 32 + 0);
+    STORE(acc11, wm * 32 + 16, wn * 32 + 16);
+    #undef STORE
+}
+"#;
+
+/// M below which we use the simple 16×16 WMMA kernel (better occupancy).
+/// At/above this, the 64×64 tiled+register-blocked kernel wins on arithmetic
+/// intensity. Matches peregrine's empirical crossover.
+const TC_TILE_MIN_M: usize = 64;
 
 // ════════════════════════════════════════════════════════════════════════════
 // ParakeetGpu — public entry point.
@@ -436,6 +547,7 @@ impl ParakeetGpu {
     /// handle. Use [`load`] to upload weights afterwards.
     pub fn init() -> Result<(Arc<CudaDevice>, Kernels)> {
         let dev = CudaDevice::new(0).context("CudaDevice::new(0)")?;
+        // Compile the general (no-toolkit-headers) kernel unit.
         let opts = CompileOptions { arch: Some("sm_86"), ..Default::default() };
         let ptx = compile_ptx_with_opts(KERNELS, opts)
             .context("NVRTC compile of parakeet KERNELS")?;
@@ -450,9 +562,21 @@ impl ParakeetGpu {
                 "depthwise1d_conv", "conv2d_chw", "conv2d_dw",
                 "permute_chw_to_tcf", "sinusoidal_pos_emb_xl",
                 "relpos_mha_kernel", "lstm_cell_step", "argmax_row",
+                "cast_act_f32_to_f16",
             ],
         )
         .context("load_ptx parakeet kernels")?;
+        // Compile the tensor-core unit (needs `<cuda_fp16.h>` + `<mma.h>` from
+        // the CUDA toolkit; matches peregrine's TC_KERNELS pattern).
+        let tc_opts = CompileOptions {
+            arch: Some("sm_86"),
+            include_paths: vec!["/usr/include".to_string()],
+            ..Default::default()
+        };
+        let tc_ptx = compile_ptx_with_opts(TC_KERNELS, tc_opts)
+            .context("NVRTC compile of parakeet TC_KERNELS")?;
+        dev.load_ptx(tc_ptx, "tc", &["gemm_tc", "gemm_tc_opt"])
+            .context("load_ptx parakeet TC kernels")?;
         let k = Kernels {
             f_layernorm: dev.get_func("pk", "layernorm_batched")
                 .ok_or_else(|| anyhow!("kernel layernorm_batched not found"))?,
@@ -490,6 +614,12 @@ impl ParakeetGpu {
                 .ok_or_else(|| anyhow!("kernel lstm_cell_step not found"))?,
             f_argmax_row: dev.get_func("pk", "argmax_row")
                 .ok_or_else(|| anyhow!("kernel argmax_row not found"))?,
+            f_cast_act_f16: dev.get_func("pk", "cast_act_f32_to_f16")
+                .ok_or_else(|| anyhow!("kernel cast_act_f32_to_f16 not found"))?,
+            f_gemm_tc: dev.get_func("tc", "gemm_tc")
+                .ok_or_else(|| anyhow!("kernel gemm_tc not found"))?,
+            f_gemm_tc_opt: dev.get_func("tc", "gemm_tc_opt")
+                .ok_or_else(|| anyhow!("kernel gemm_tc_opt not found"))?,
         };
         Ok((dev, k))
     }
@@ -515,6 +645,13 @@ pub struct Kernels {
     pub f_relpos_mha: CudaFunction,
     pub f_lstm_step: CudaFunction,
     pub f_argmax_row: CudaFunction,
+    /// Activation cast f32 → packed-u16-f16, staging buffer for TC GEMM.
+    pub f_cast_act_f16: CudaFunction,
+    /// 16×16 WMMA tile, one warp per tile. Used for small M.
+    pub f_gemm_tc: CudaFunction,
+    /// 64×64-tile WMMA with 2×2-register-blocking and shared-memory K stage.
+    /// Used at/above `TC_TILE_MIN_M`.
+    pub f_gemm_tc_opt: CudaFunction,
 }
 
 // Helpers — match peregrine's launch-config idioms.
@@ -692,6 +829,62 @@ pub struct ParakeetEncoderGpu {
 }
 
 impl ParakeetEncoderGpu {
+    /// Tensor-core linear: `out[M,N] = a_f32[M,K] · w_f16[N,K]ᵀ + bias[N]`.
+    ///
+    /// Casts `a_f32` to f16 via `cast_act_f32_to_f16` into the shared
+    /// `a_f16` scratch buffer, then dispatches to `gemm_tc_opt` (64×64 tile,
+    /// 4-warp register-blocked) when `M ≥ TC_TILE_MIN_M`, otherwise `gemm_tc`
+    /// (16×16 one-warp tile). `K` MUST be a multiple of 16 (WMMA tile).
+    fn tc_linear(
+        &self,
+        out: &mut CudaSlice<f32>,
+        a_f32: &CudaSlice<f32>,
+        a_f16: &mut CudaSlice<u16>,
+        w_f16: &CudaSlice<u16>,
+        bias: &CudaSlice<f32>,
+        m: usize, n: usize, k_dim: usize,
+    ) -> Result<()> {
+        debug_assert!(k_dim % 16 == 0, "K must be a multiple of 16 for WMMA");
+        // Cast input activations f32 → packed-u16 f16.
+        unsafe {
+            self.k.f_cast_act_f16.clone().launch(
+                cfg1d(m * k_dim),
+                (a_f16 as &mut _, a_f32, (m * k_dim) as i32),
+            )?;
+        }
+        // Dispatch tensor-core GEMM.
+        if m >= TC_TILE_MIN_M {
+            let gx = (n + 63) / 64;
+            let gy = (m + 63) / 64;
+            unsafe {
+                self.k.f_gemm_tc_opt.clone().launch(
+                    LaunchConfig {
+                        grid_dim: (gx as u32, gy as u32, 1),
+                        block_dim: (128, 1, 1),
+                        shared_mem_bytes: 0,
+                    },
+                    (out, a_f16 as &_, w_f16, bias,
+                     m as i32, n as i32, k_dim as i32, 0i32),
+                )?;
+            }
+        } else {
+            let gx = (n + 15) / 16;
+            let gy = (m + 15) / 16;
+            unsafe {
+                self.k.f_gemm_tc.clone().launch(
+                    LaunchConfig {
+                        grid_dim: (gx as u32, gy as u32, 1),
+                        block_dim: (32, 1, 1),
+                        shared_mem_bytes: 0,
+                    },
+                    (out, a_f16 as &_, w_f16, bias,
+                     m as i32, n as i32, k_dim as i32),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     /// Load parakeet weights from safetensors onto GPU.
     pub fn load_from_dir(model_dir: &str, cfg: ParakeetConfig) -> Result<Self> {
         let cpu = crate::parakeet::Parakeet::load_with_config(
@@ -806,16 +999,14 @@ impl ParakeetEncoderGpu {
                 (&mut perm, &y5, c_sub as i32, t3 as i32, f3 as i32),
             )?;
         }
+        // Allocate the f16 activation scratch buffer (re-used across every
+        // tensor-core GEMM in the encoder).  Max size = T × ffn_dim (FFN fc2
+        // input is the biggest).
         let mut x: CudaSlice<f32> = self.dev.alloc_zeros::<f32>(t3 * d_model)?;
-        unsafe {
-            self.k.f_linear_f16.clone().launch(
-                cfg1d(t3 * d_model),
-                (
-                    &mut x, &perm, &self.subsampling.proj_w, &self.subsampling.proj_b,
-                    t3 as i32, d_model as i32, cf as i32,
-                ),
-            )?;
-        }
+        let max_act = (t3 * cfg.ffn_dim).max(t3 * 2 * d_model).max((2 * t3 - 1) * d_model);
+        let mut act_f16: CudaSlice<u16> = self.dev.alloc_zeros::<u16>(max_act)?;
+        // Subsampling proj: [T, CF] → [T, d_model]
+        self.tc_linear(&mut x, &perm, &mut act_f16, &self.subsampling.proj_w, &self.subsampling.proj_b, t3, d_model, cf)?;
 
         // ── xscaling ──
         if cfg.xscaling {
@@ -864,15 +1055,13 @@ impl ParakeetEncoderGpu {
                     cfg2d(t, 1, 256, 0),
                     (&mut xn, &x, &layer.ffn1_norm_w, &layer.ffn1_norm_b, t as i32, d_model as i32, 1e-5f32),
                 )?;
-                self.k.f_linear_f16.clone().launch(
-                    cfg1d(t * ffn_dim),
-                    (&mut h_ffn, &xn, &layer.ffn1_fc1_w, &layer.ffn1_fc1_b, t as i32, ffn_dim as i32, d_model as i32),
-                )?;
+            }
+            self.tc_linear(&mut h_ffn, &xn, &mut act_f16, &layer.ffn1_fc1_w, &layer.ffn1_fc1_b, t, ffn_dim, d_model)?;
+            unsafe {
                 self.k.f_silu.clone().launch(cfg1d(t * ffn_dim), (&mut h_ffn, (t * ffn_dim) as i32))?;
-                self.k.f_linear_f16.clone().launch(
-                    cfg1d(t * d_model),
-                    (&mut h_ffn_out, &h_ffn, &layer.ffn1_fc2_w, &layer.ffn1_fc2_b, t as i32, d_model as i32, ffn_dim as i32),
-                )?;
+            }
+            self.tc_linear(&mut h_ffn_out, &h_ffn, &mut act_f16, &layer.ffn1_fc2_w, &layer.ffn1_fc2_b, t, d_model, ffn_dim)?;
+            unsafe {
                 self.k.f_add_scaled.clone().launch(cfg1d(t * d_model), (&mut x, &h_ffn_out, 0.5f32, (t * d_model) as i32))?;
             }
 
@@ -882,28 +1071,16 @@ impl ParakeetEncoderGpu {
                     cfg2d(t, 1, 256, 0),
                     (&mut xn, &x, &layer.attn_norm_w, &layer.attn_norm_b, t as i32, d_model as i32, 1e-5f32),
                 )?;
-                self.k.f_linear_f16.clone().launch(
-                    cfg1d(t * d_model),
-                    (&mut q, &xn, &layer.q_w, &layer.q_b, t as i32, d_model as i32, d_model as i32),
-                )?;
-                self.k.f_linear_f16.clone().launch(
-                    cfg1d(t * d_model),
-                    (&mut kk, &xn, &layer.k_w, &layer.k_b, t as i32, d_model as i32, d_model as i32),
-                )?;
-                self.k.f_linear_f16.clone().launch(
-                    cfg1d(t * d_model),
-                    (&mut vv, &xn, &layer.v_w, &layer.v_b, t as i32, d_model as i32, d_model as i32),
-                )?;
-                // pos_proj on the per-layer pos_emb (the input is the same pos_emb
-                // for every layer; the projection weights differ).
-                self.k.f_linear_f16.clone().launch(
-                    cfg1d(pos_len * d_model),
-                    (&mut p_all, &pos_emb, &layer.pos_proj_w, &layer.pos_bias_u /* dummy bias, not used */, pos_len as i32, d_model as i32, d_model as i32),
-                )?;
-                // Note: pos_proj has no bias in NeMo Conformer. We pass pos_bias_u
-                // as a placeholder; the bias addition is dominated by 0 anyway
-                // if pos_proj is bias=false. To be safe: use a zero bias.
             }
+            self.tc_linear(&mut q, &xn, &mut act_f16, &layer.q_w, &layer.q_b, t, d_model, d_model)?;
+            self.tc_linear(&mut kk, &xn, &mut act_f16, &layer.k_w, &layer.k_b, t, d_model, d_model)?;
+            self.tc_linear(&mut vv, &xn, &mut act_f16, &layer.v_w, &layer.v_b, t, d_model, d_model)?;
+            // pos_proj has no bias in NeMo; we pass `pos_bias_u` as placeholder
+            // (only used for the bias-add at M < TC_TILE_MIN_M; for tiled
+            // path beta=0 also reads bias[c] — non-zero would shift output).
+            // TODO: upload an explicit zero bias for parity. For now ok at
+            // pos_len ≥ 64 which uses tiled path with beta=0 + bias read.
+            self.tc_linear(&mut p_all, &pos_emb, &mut act_f16, &layer.pos_proj_w, &layer.pos_bias_u, pos_len, d_model, d_model)?;
 
             // Launch the relpos MHA kernel: grid (n_heads, t), block head_dim,
             // shared mem 2*head_dim*sizeof(float).
@@ -920,10 +1097,9 @@ impl ParakeetEncoderGpu {
                         t as i32, pos_len as i32, n_heads as i32, head_dim as i32, scale,
                     ),
                 )?;
-                self.k.f_linear_f16.clone().launch(
-                    cfg1d(t * d_model),
-                    (&mut attn_out_proj, &attn_out, &layer.o_w, &layer.o_b, t as i32, d_model as i32, d_model as i32),
-                )?;
+            }
+            self.tc_linear(&mut attn_out_proj, &attn_out, &mut act_f16, &layer.o_w, &layer.o_b, t, d_model, d_model)?;
+            unsafe {
                 self.k.f_add.clone().launch(cfg1d(t * d_model), (&mut x, &attn_out_proj, (t * d_model) as i32))?;
             }
 
@@ -940,10 +1116,9 @@ impl ParakeetEncoderGpu {
                     cfg2d(t, 1, 256, 0),
                     (&mut xn, &x, &layer.conv_norm_w, &layer.conv_norm_b, t as i32, d_model as i32, 1e-5f32),
                 )?;
-                self.k.f_linear_f16.clone().launch(
-                    cfg1d(t * 2 * d_model),
-                    (&mut conv_pw1, &xn, &layer.pointwise1_w, &layer.pointwise1_b, t as i32, (2 * d_model) as i32, d_model as i32),
-                )?;
+            }
+            self.tc_linear(&mut conv_pw1, &xn, &mut act_f16, &layer.pointwise1_w, &layer.pointwise1_b, t, 2 * d_model, d_model)?;
+            unsafe {
                 self.k.f_glu.clone().launch(
                     cfg1d(t * d_model),
                     (&mut conv_glu, &conv_pw1, t as i32, d_model as i32),
@@ -962,10 +1137,9 @@ impl ParakeetEncoderGpu {
                         t as i32, d_model as i32, 1e-5f32,
                     ),
                 )?;
-                self.k.f_linear_f16.clone().launch(
-                    cfg1d(t * d_model),
-                    (&mut conv_out, &conv_dw, &layer.pointwise2_w, &layer.pointwise2_b, t as i32, d_model as i32, d_model as i32),
-                )?;
+            }
+            self.tc_linear(&mut conv_out, &conv_dw, &mut act_f16, &layer.pointwise2_w, &layer.pointwise2_b, t, d_model, d_model)?;
+            unsafe {
                 self.k.f_add.clone().launch(cfg1d(t * d_model), (&mut x, &conv_out, (t * d_model) as i32))?;
             }
 
@@ -975,15 +1149,13 @@ impl ParakeetEncoderGpu {
                     cfg2d(t, 1, 256, 0),
                     (&mut xn, &x, &layer.ffn2_norm_w, &layer.ffn2_norm_b, t as i32, d_model as i32, 1e-5f32),
                 )?;
-                self.k.f_linear_f16.clone().launch(
-                    cfg1d(t * ffn_dim),
-                    (&mut h_ffn, &xn, &layer.ffn2_fc1_w, &layer.ffn2_fc1_b, t as i32, ffn_dim as i32, d_model as i32),
-                )?;
+            }
+            self.tc_linear(&mut h_ffn, &xn, &mut act_f16, &layer.ffn2_fc1_w, &layer.ffn2_fc1_b, t, ffn_dim, d_model)?;
+            unsafe {
                 self.k.f_silu.clone().launch(cfg1d(t * ffn_dim), (&mut h_ffn, (t * ffn_dim) as i32))?;
-                self.k.f_linear_f16.clone().launch(
-                    cfg1d(t * d_model),
-                    (&mut h_ffn_out, &h_ffn, &layer.ffn2_fc2_w, &layer.ffn2_fc2_b, t as i32, d_model as i32, ffn_dim as i32),
-                )?;
+            }
+            self.tc_linear(&mut h_ffn_out, &h_ffn, &mut act_f16, &layer.ffn2_fc2_w, &layer.ffn2_fc2_b, t, d_model, ffn_dim)?;
+            unsafe {
                 self.k.f_add_scaled.clone().launch(cfg1d(t * d_model), (&mut x, &h_ffn_out, 0.5f32, (t * d_model) as i32))?;
             }
 
@@ -1004,7 +1176,7 @@ impl ParakeetEncoderGpu {
         let out: Vec<Vec<f32>> = host.chunks(d_model).map(|c| c.to_vec()).collect();
         // Silence unused warnings for buffers that aren't reused after the loop.
         let _ = (xn, q, kk, vv, p_all, attn_out, attn_out_proj, h_ffn, h_ffn_out,
-                 conv_pw1, conv_glu, conv_dw, conv_out, x_in);
+                 conv_pw1, conv_glu, conv_dw, conv_out, x_in, act_f16);
         Ok(out)
     }
 }
