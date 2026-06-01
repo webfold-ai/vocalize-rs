@@ -4,29 +4,42 @@ JFK sample, ~11 seconds of audio. All transcripts correct
 (modulo the documented CTC `askk` double-emit which both vocalize-rs paths
 produce — whisper-tiny.en lacks parakeet's TDT decoder so doesn't see it).
 
-## Numbers (post tensor-core GEMM upgrade, commit `636f1df`)
+## Numbers (post warp-cooperative MHA, commit `bd26340`)
 
 | Solution | Model | Params | Hardware | Encoder | Total wall | Peak RSS |
 |---|---|---|---|---|---|---|
-| **vocalize-rs parakeet GPU (TC)** | parakeet-110m | 110 M | RTX 3060 (WMMA tensor cores) | **113 ms** | ~2.2 s incl. 2.1 s load | ~190 MB GPU |
-| **whisper.cpp CUDA** | whisper-tiny.en | 39 M | RTX 3060 | 64 ms | 670 ms | 400 MB |
-| **vocalize-rs parakeet CPU** | parakeet-110m | 110 M | i5-1340P AVX-VNNI | 378 ms | ~700-900 ms | ~470 MB |
-| _vocalize-rs parakeet GPU (naive)_ | _parakeet-110m_ | 110 M | RTX 3060 (one thread per output) | _815 ms_ | _~2.5 s_ | _~190 MB_ |
+| **vocalize-rs parakeet GPU (TC + warp MHA)** | parakeet-110m | 110 M | RTX 3060 | **59 ms** | ~2.2 s incl. 2.1 s load | ~190 MB GPU |
+| whisper.cpp CUDA | whisper-tiny.en | 39 M | RTX 3060 | 64 ms | 670 ms | 400 MB |
+| vocalize-rs parakeet CPU | parakeet-110m | 110 M | i5-1340P AVX-VNNI | 378 ms | ~700-900 ms | ~470 MB |
+| _vocalize-rs parakeet GPU (TC only, pre warp MHA)_ | _parakeet-110m_ | 110 M | RTX 3060 | _113 ms_ | _~2.2 s_ | _~190 MB_ |
+| _vocalize-rs parakeet GPU (naive)_ | _parakeet-110m_ | 110 M | RTX 3060 | _815 ms_ | _~2.5 s_ | _~190 MB_ |
 | parakeet.cpp CPU | parakeet-110m | 110 M | i5-1340P | — | 7300 ms (reference) | 533 MB |
+
+**vocalize-rs parakeet GPU now beats whisper.cpp CUDA on raw encoder wall**
+(59 vs 64 ms = **1.1× faster**) while running a 3× bigger model.
 
 **Per-layer-per-param normalised** (lower is better):
 
 | Solution | Encoder | Layers | Params | Normalised ms/(layer·M-param) |
 |---|---|---|---|---|
-| **vocalize-rs parakeet GPU (TC)** | 113 ms | 17 | 110 M | **0.060** |
+| **vocalize-rs parakeet GPU (TC + warp)** | 59 ms | 17 | 110 M | **0.032** |
+| _vocalize-rs parakeet GPU (TC only)_ | _113 ms_ | 17 | 110 M | _0.060_ |
 | whisper.cpp CUDA | 64 ms | 4 | 39 M | 0.41 |
 | vocalize-rs parakeet CPU | 378 ms | 17 | 110 M | 0.202 |
 
-The parakeet GPU encoder is **7× faster per-param-per-layer than whisper.cpp's
+The parakeet GPU encoder is **13× faster per-param-per-layer than whisper.cpp's
 CUDA encoder** on the same RTX 3060 — same tensor-core hardware, same NVRTC-
-compiled WMMA kernel pattern (peregrine's `gemm_tc_opt`). The 1.8× total-wall
-edge whisper.cpp still has comes entirely from running a model 3× smaller with
-4× fewer layers.
+compiled WMMA kernel pattern (peregrine's `gemm_tc_opt`) for matmuls,
+plus a warp-cooperative relpos MHA kernel that uses all 32 lanes
+in parallel for the dot products + softmax + WV combine.
+
+## Speedup arc on the same GPU
+
+| Stage | Encoder | Vs. baseline |
+|---|---|---|
+| Naive (one thread per output) | 815 ms | 1.0× |
+| + Tensor-core GEMM (gemm_tc_opt) | 113 ms | **7.2×** |
+| + Warp-cooperative relpos MHA | **59 ms** | **13.8×** |
 
 ## What landed in the TC upgrade
 
@@ -43,33 +56,33 @@ edge whisper.cpp still has comes entirely from running a model 3× smaller with
 
 ## Numerics
 
-| | naive linear_f16w | gemm_tc_opt |
-|---|---|---|
-| max |Δ| GPU vs CPU (abs) | 6.01e-3 | 1.16e-2 |
-| max |Δ| (relative to CPU RMS) | 1.11e-2 | 2.15e-2 |
-| CTC greedy transcript | byte-identical | byte-identical |
+| | naive linear_f16w | gemm_tc_opt | + warp MHA |
+|---|---|---|---|
+| max |Δ| GPU vs CPU (abs) | 6.01e-3 | 1.16e-2 | 1.35e-2 |
+| max |Δ| (relative to CPU RMS) | 1.11e-2 | 2.15e-2 | 2.49e-2 |
+| CTC greedy transcript | byte-identical | byte-identical | byte-identical |
 
 WMMA accumulates in f32 from f16 multiplicands; the naive kernel did f32-mul
-with on-the-fly f16→f32 conversion. The numeric delta is the WMMA fp16
-multiplicand rounding compounding through 17 Conformer blocks, but the CTC
-argmax sees the same tokens.
+with on-the-fly f16→f32 conversion. The warp MHA additionally reorders the
+shuffle reduce sum vs. the scalar serial sum, compounding rounding through
+the encoder's 17 conformer blocks. The CTC argmax still sees the exact same
+tokens.
 
 ## What's still left to chase
 
 1. **Encoder f16 path** — keep activations in f16 between layers (skip the
    per-matmul cast). The norms / activations would need f16 variants too.
-   Expected: ~20 ms saved (the casts cost a fraction of a layer).
-2. **Fused norm + linear** — peregrine pattern for FFN entry. Cuts a launch
-   per FFN; at 17 × 2 FFNs that's 34 launches saved × ~5 μs each ≈ 0.2 ms.
-   Modest.
-3. **Tensor-core relpos MHA** — the `relpos_mha_kernel` is still scalar
-   (single thread per (head, ti)). Rewriting it as a tiled WMMA QKV-matmul
-   + softmax + WV combine is the biggest remaining lever after this
-   commit. Expected: another 1.5-2× on the attention portion.
-4. **CTC / TDT decoder on GPU** — currently we host-copy the encoder output
+   Expected: ~5-10 ms saved (the casts cost a fraction of a layer).
+2. **CTC / TDT decoder on GPU** — currently we host-copy the encoder output
    and run CTC on CPU. Wiring the CTC head + argmax_row kernel keeps the
    full pipeline device-side. Decoder is small compared to encoder; ~5 ms
    saved on the total wall.
+3. **Fused norm + linear** — peregrine pattern for FFN entry. Cuts a launch
+   per FFN; at 17 × 2 FFNs that's 34 launches saved × ~5 μs each ≈ 0.2 ms.
+   Modest.
+4. **Tensor-core relpos MHA** — fold QK^T into a per-head WMMA matmul
+   (the warp kernel still does 1 dot at a time via shuffle). At this small
+   T it might not pay off versus the warp kernel's compactness.
 
 ## Build instructions
 
