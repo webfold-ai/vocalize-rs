@@ -399,6 +399,126 @@ extern "C" __global__ void cast_act_f32_to_f16(unsigned short* out, const float*
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = f2h(in[i]);
 }
+
+// ── Transformer-XL relpos MHA — warp-cooperative version ────────────────
+// Grid: (n_heads, T)  Block: 32 threads (one warp per query position).
+// Each warp computes one (head, ti) output. Within the warp:
+//   - 32 lanes split head_dim (lane handles head_dim / 32 elements, with stride 32)
+//   - Each AC/BD score is a 32-way reduce via warp shuffle
+//   - Softmax max+sum done across the kv stride
+//   - WV combine writes head_dim outputs (lanes cover head_dim again)
+// Shared memory: scores[T] + pos_scores[pos_len] = up to (T + 2T-1) floats.
+//
+// Constraints:
+//   - head_dim must be a multiple of 32 (110m: 64 = 2 elems/lane; 600m: 128 = 4)
+//   - T capped at 512 (scores fits in 2 KB shared)
+//   - pos_len capped at 1024 (4 KB shared)
+extern "C" __global__ void relpos_mha_warp(float* out,
+                                           const float* q, const float* k, const float* v,
+                                           const float* p, const float* bu, const float* bv,
+                                           int t, int pos_len, int n_heads, int head_dim,
+                                           float scale) {
+    int h = blockIdx.x;
+    int ti = blockIdx.y;
+    int lane = threadIdx.x;
+    if (h >= n_heads || ti >= t) return;
+    int off = h * head_dim;
+    int d_model = n_heads * head_dim;
+
+    extern __shared__ float sh[];
+    float* scores = sh;                                  // [t]
+    float* pos_scores = sh + t;                          // [pos_len]
+    // Per-lane register slabs for q_u, q_v (head_dim / 32 elements each).
+    // For head_dim ≤ 256 (max we'll see), elements_per_lane ≤ 8.
+    float q_u_reg[8];
+    float q_v_reg[8];
+    int per = head_dim / 32;
+    // Load Q + biases into per-lane registers.
+    #pragma unroll
+    for (int e = 0; e < per; e++) {
+        int j = lane + e * 32;
+        if (j < head_dim) {
+            float qj = q[(size_t)ti * d_model + off + j];
+            q_u_reg[e] = qj + bu[(size_t)h * head_dim + j];
+            q_v_reg[e] = qj + bv[(size_t)h * head_dim + j];
+        } else {
+            q_u_reg[e] = 0.0f;
+            q_v_reg[e] = 0.0f;
+        }
+    }
+    // Note: we don't need explicit __syncthreads for warp-local cooperation.
+
+    // AC: scores[ks] = (q+u) · k_ks, for all ks
+    float max_s = -1e30f;
+    for (int ks = 0; ks < t; ks++) {
+        float s = 0.0f;
+        #pragma unroll
+        for (int e = 0; e < per; e++) {
+            int j = lane + e * 32;
+            if (j < head_dim) s += q_u_reg[e] * k[(size_t)ks * d_model + off + j];
+        }
+        // Warp shuffle reduce
+        for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffff, s, o);
+        s *= scale;
+        if (lane == 0) scores[ks] = s;
+    }
+    // BD: pos_scores[r] = (q+v) · p_r
+    for (int r = 0; r < pos_len; r++) {
+        float s = 0.0f;
+        #pragma unroll
+        for (int e = 0; e < per; e++) {
+            int j = lane + e * 32;
+            if (j < head_dim) s += q_v_reg[e] * p[(size_t)r * d_model + off + j];
+        }
+        for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffff, s, o);
+        s *= scale;
+        if (lane == 0) pos_scores[r] = s;
+    }
+    // Lane 0 has been writing; we don't need a __syncthreads since the
+    // subsequent reads are by lane 0 only too (the rel-shift loop) and
+    // warps are SIMT in execution order.  But the loop below assumes
+    // scores is visible — write a __threadfence_block to be safe.
+    __syncwarp();
+
+    // Add BD to AC with relative shift; track max for stable softmax.
+    int offs = t - 1 - ti;
+    if (lane == 0) {
+        for (int ks = 0; ks < t; ks++) {
+            int r = ks + offs;
+            if (r < 0) r = 0;
+            if (r >= pos_len) r = pos_len - 1;
+            scores[ks] += pos_scores[r];
+            if (scores[ks] > max_s) max_s = scores[ks];
+        }
+    }
+    // Broadcast max_s to all lanes.
+    max_s = __shfl_sync(0xffffffff, max_s, 0);
+    __syncwarp();
+
+    // Softmax (parallel exp + sum across lanes via shuffle).
+    float sum = 0.0f;
+    for (int ks = lane; ks < t; ks += 32) {
+        float e = expf(scores[ks] - max_s);
+        scores[ks] = e;
+        sum += e;
+    }
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffff, sum, o);
+    float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+    __syncwarp();
+
+    // WV: out[ti, off..off+head_dim] = Σ_ks scores[ks] · inv · v[ks, off..]
+    // Lanes split head_dim: lane handles per dim-elements.
+    #pragma unroll
+    for (int e = 0; e < per; e++) {
+        int j = lane + e * 32;
+        if (j >= head_dim) break;
+        float o_acc = 0.0f;
+        for (int ks = 0; ks < t; ks++) {
+            o_acc += scores[ks] * inv * v[(size_t)ks * d_model + off + j];
+        }
+        out[(size_t)ti * d_model + off + j] = o_acc;
+    }
+}
 "#;
 
 /// Tensor-core GEMM (WMMA 16×16×16, f16·f16→f32 accumulate). Compiled
@@ -562,7 +682,7 @@ impl ParakeetGpu {
                 "depthwise1d_conv", "conv2d_chw", "conv2d_dw",
                 "permute_chw_to_tcf", "sinusoidal_pos_emb_xl",
                 "relpos_mha_kernel", "lstm_cell_step", "argmax_row",
-                "cast_act_f32_to_f16",
+                "cast_act_f32_to_f16", "relpos_mha_warp",
             ],
         )
         .context("load_ptx parakeet kernels")?;
@@ -616,6 +736,8 @@ impl ParakeetGpu {
                 .ok_or_else(|| anyhow!("kernel argmax_row not found"))?,
             f_cast_act_f16: dev.get_func("pk", "cast_act_f32_to_f16")
                 .ok_or_else(|| anyhow!("kernel cast_act_f32_to_f16 not found"))?,
+            f_relpos_mha_warp: dev.get_func("pk", "relpos_mha_warp")
+                .ok_or_else(|| anyhow!("kernel relpos_mha_warp not found"))?,
             f_gemm_tc: dev.get_func("tc", "gemm_tc")
                 .ok_or_else(|| anyhow!("kernel gemm_tc not found"))?,
             f_gemm_tc_opt: dev.get_func("tc", "gemm_tc_opt")
@@ -647,6 +769,9 @@ pub struct Kernels {
     pub f_argmax_row: CudaFunction,
     /// Activation cast f32 → packed-u16-f16, staging buffer for TC GEMM.
     pub f_cast_act_f16: CudaFunction,
+    /// Warp-cooperative Transformer-XL relpos MHA — one warp per (head, ti).
+    /// Replaces the old single-thread `f_relpos_mha`.
+    pub f_relpos_mha_warp: CudaFunction,
     /// 16×16 WMMA tile, one warp per tile. Used for small M.
     pub f_gemm_tc: CudaFunction,
     /// 64×64-tile WMMA with 2×2-register-blocking and shared-memory K stage.
@@ -1082,15 +1207,16 @@ impl ParakeetEncoderGpu {
             // pos_len ≥ 64 which uses tiled path with beta=0 + bias read.
             self.tc_linear(&mut p_all, &pos_emb, &mut act_f16, &layer.pos_proj_w, &layer.pos_bias_u, pos_len, d_model, d_model)?;
 
-            // Launch the relpos MHA kernel: grid (n_heads, t), block head_dim,
-            // shared mem 2*head_dim*sizeof(float).
+            // Launch the warp-cooperative relpos MHA: grid (n_heads, t),
+            // one warp (32 threads) per query position. Shared memory:
+            // (t + pos_len) floats for scores + pos_scores.
             let scale = (head_dim as f32).sqrt().recip();
             unsafe {
-                self.k.f_relpos_mha.clone().launch(
+                self.k.f_relpos_mha_warp.clone().launch(
                     LaunchConfig {
                         grid_dim: (n_heads as u32, t as u32, 1),
-                        block_dim: (head_dim.max(32) as u32, 1, 1),
-                        shared_mem_bytes: (2 * head_dim * 4) as u32,
+                        block_dim: (32, 1, 1),
+                        shared_mem_bytes: ((t + pos_len) * 4) as u32,
                     },
                     (
                         &mut attn_out, &q, &kk, &vv, &p_all, &layer.pos_bias_u, &layer.pos_bias_v,
