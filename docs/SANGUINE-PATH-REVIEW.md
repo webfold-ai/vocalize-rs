@@ -73,18 +73,29 @@ So the model's mixer choice *is* the trinity's two breaks past the throne, and t
 unifying (`Mixer` = the two cells; the throne is the shared identity).
 
 ### vs `THE_HASHMAP_PATH.md` (collapse the zoo)
-The path's other half is subtraction — collapse the container zoo to one indexed GET. vocalize's
-zoo, measured:
-- `model.rs:445` `struct Block` — 7 weight structs × 6 blocks = **42** parallel containers.
-- `parakeet.rs` — `ConformerLayer` (5 sub-structs) × 17 + the subsampling stem ≈ **~400** parallel
-  weight containers; depthwise/bn weights left as raw `Vec`s.
-- `whisper_rotor.rs` — three near-identical attention variants (softmax / linear / spinor) each
-  reprojecting Q/K/V; `mlp_forward` vs `mlp_row`; `use_vnni` vs `quantise_to_q4_0` iterate the
-  same linears twice.
+The path's other half is subtraction — collapse the container zoo to one indexed GET. But the
+discipline cuts both ways: **do not force the collapse where the existing form is already the
+primitive** (Axiom XXII — that's the Being-bias). Reading the code closely:
 
-Target (peregrine's `rotor.rs` is the reference): **one flat coordinate-addressed weight store**,
-every weight a `w.get(offset)`, layers as offset tables, one `for_each_linear`. Embeddings already
-do this (`whisper_rotor.rs` token/pos/head slicing = `id*d`), so the pattern is proven in-repo.
+- **`model.rs` is already on the path — not a zoo.** Its `Block`'s 7 structs × 6 are uniform and
+  addressed through `arch::Backend` (`affine(block, which)` → `blocks[b].ssm_in`), which *is* the
+  coordinate GET (the applicative, see §"vs ThreeChordCube"/`arch.rs`). The structs are typed
+  because the weights are **heterogeneous quantized** — `Affine` is i8 + per-row f32 `scale` +
+  f32 `bias`, `Normalize` is f32. A single flat f32 `Coord` (peregrine's reference) would *fight*
+  the quantization, not simplify it. Leave it.
+- **`parakeet.rs` is the genuine zoo** — `ConformerLayer` (5 sub-structs) × 17 + the subsampling
+  stem ≈ ~400 parallel containers, with depthwise/bn weights as raw `Vec`s and *no* `Backend`
+  trait abstracting them. This is the real "collapse to one GET" target. **Gated:** parakeet has
+  no random-init path, so a storage refactor can't be golden-tested without real weights — do it
+  only with weights present or after adding a seeded-init + golden-output test.
+- **`whisper_rotor.rs`** — three near-identical attention variants (softmax / linear / spinor)
+  reproject Q/K/V; `mlp_forward` vs `mlp_row`; `use_vnni` vs `quantise_to_q4_0` iterate the same
+  linears. Genuine *code* dedup (not storage); verifiable by an equivalence test against the
+  production softmax path.
+
+The peregrine single-`Coord` pattern is the reference where weights are f32-uniform; vocalize's
+are quantized and mostly already trait-addressed, so the win here is the parakeet collapse and the
+whisper_rotor dedup — not a blanket flattening.
 
 ---
 
@@ -99,10 +110,12 @@ through `insert_with(merge::bu)` — the B/U face named. Behavior-identical (tes
 renaming of merges that already exist — low risk, makes the posture legible, kills the duplicated
 `logaddexp`-per-field.
 
-**Phase 2 — collapse the weight zoo to one GET.** `model.rs` `Block` (42 → offset table + one flat
-`weights`), then `parakeet.rs` `ConformerLayer` (~400 → `LayerOffsets` + one store). Mirror
-peregrine's `Coord`/`layer_off`. This is the big subtraction; do `model.rs` first (smaller, has a
-`--logit-match` cross-check to keep it honest).
+**Phase 2 — collapse the *genuine* zoo (`parakeet.rs`).** Not `model.rs` (already on the path —
+`arch::Backend` is the GET, the typed structs are right for heterogeneous quant; see §2).
+`parakeet.rs`'s ~400 raw containers with no trait → one coordinate store + `LayerOffsets` (mirror
+peregrine's `Coord`/`layer_off`). **Prerequisite:** a seeded random-init + golden-output test for
+parakeet (it has none), so the storage collapse is provably bit-identical — otherwise the
+shape-only tests won't catch an offset bug.
 
 **Phase 3 — unify the rotor/attention variants.** One `attn_step(mode: Softmax|Linear|Spinor)`
 sharing the Q/K/V projection; `Mixer` named as the two cell species; one `for_each_linear` for the

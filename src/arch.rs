@@ -34,6 +34,14 @@ pub enum Lin {
 /// A computation backend: supplies the primitive operations over its own value type `T`.
 /// The backend owns the weights (addressed by block index + slot) and, for streaming
 /// backends, the per-block SSM state that [`Backend::scan`] threads.
+///
+/// This is THE FIRST MOVE (Sanguine `UniversalApplicativeLift`): **meaning is the
+/// applicative, not the structure.** The model is written *once* — [`net_forward`], the Term —
+/// and a `Backend` is a choice of *meaning* for it (the merge/`app`). The two backends
+/// (`model::F32Backend` pure-Rust inference, `bin/train::CandleBackend` autograd) are the same
+/// Term under two applicatives, not two transcriptions. The weight access — `affine(block,
+/// which)`, `norm(block, which)`, `scan(block)` — IS the coordinate GET (addresses are
+/// coordinates, not a struct zoo): the `(block, slot)` pair is the key, the backend the store.
 pub trait Backend {
     type T: Clone;
     fn layers(&self) -> usize;
