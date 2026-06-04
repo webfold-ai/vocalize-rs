@@ -13,6 +13,7 @@
 //! the fusion weight `α` absorbs the scale, and it's trivial and robust to estimate.
 
 use crate::model::VOCAB;
+use crate::trinity::{insert_with, merge};
 use std::collections::HashMap;
 
 const BACKOFF: f32 = 0.4; // stupid-backoff λ
@@ -51,8 +52,11 @@ impl CharLm {
                 let lo = i + 1 - (i + 1).min(order);
                 for start in lo..=i {
                     let gram = &ids[start..=i];
-                    *grams.entry(gram.to_vec()).or_insert(0) += 1;
-                    *ctx_total.entry(ids[start..i].to_vec()).or_insert(0) += 1;
+                    // The n-gram counts are the B/U Accumulator face of the hashmap trinity:
+                    // `insert_with(merge::bu)` is `HashTrinity.count_two` (combine = `+`). The
+                    // lookups in `log_score` (`self.grams.get`) are the B (Map) face.
+                    insert_with(&mut grams, merge::bu, gram.to_vec(), 1);
+                    insert_with(&mut ctx_total, merge::bu, ids[start..i].to_vec(), 1);
                 }
             }
         }

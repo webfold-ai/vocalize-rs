@@ -30,6 +30,12 @@ pub mod rotor;
 pub mod scan;
 pub mod streaming;
 
+/// The hashmap trinity — one structure, the merge is the only freedom (Sanguine's
+/// `HashTrinity.lean` / `THE_HASHMAP_PATH.md`). The four faces (Set/Map/Accumulator/Graph)
+/// are `insert_with` at one of four merges; the codebase uses it to NAME the merge it's
+/// already doing (an n-gram count is the B/U Accumulator face).
+pub mod trinity;
+
 /// whisper-tiny.en weights, loaded onto the rotor architecture (reexpression: same
 /// matrices, attention recurrence form). See module docs for the design.
 pub mod whisper_rotor;
