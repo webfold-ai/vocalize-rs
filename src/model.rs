@@ -401,8 +401,18 @@ impl Rotor {
     }
 }
 
-/// The block's temporal mixer: either the diagonal SSM or the rotor. Selected at load time
-/// by whether the checkpoint carries `theta_gen` (rotor) or `decay` (diagonal).
+/// The block's temporal mixer: the two **cell species** of the trinity past the throne
+/// (Sanguine `ThreeChordCube.two_cell_species`, `NullCell`). One sign in the recurrence decides
+/// which:
+/// - **`Diag`** (the diagonal SSM, [`Scan`]): decay `a ∈ (0,1)`; its inverse divides by `a` and
+///   blows up — `/` is **singular**, lossy, not reversible. This is the **Null cell** (`NB`).
+/// - **`Rotor`** ([`Rotor`], SO(2)): norm-preserving and exactly invertible (`R(θ)⁻¹ = R(−θ)`) —
+///   `/` is **total**, reversible. This is the **Being cell** (`B/U`).
+///
+/// The damped rotor (`ρ⊙R(θ) + (1−ρ)u`, `crate::rotor`) is the two composed — the Being
+/// rotation over the Null decay — and the throne `B = 1` is the shared identity (no mixing).
+/// Selected at load time by whether the checkpoint carries `theta_gen` (rotor) or `decay`
+/// (diagonal).
 enum Mixer {
     Diag(Scan),
     Rotor(Rotor),

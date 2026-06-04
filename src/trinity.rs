@@ -2,9 +2,9 @@
 //!
 //! Working Rust mirror of the Sanguine corpus's `proof/Substrate/Algebra/HashTrinity.lean`
 //! and `theory/THE_HASHMAP_PATH.md`. There is ONE data structure worth mastering — the
-//! hashmap, the *dictionary-as-applicative* `K → V` — and ONE operation, [`insert_with`]:
+//! hashmap, the *dictionary-as-applicative* `K → V` — and ONE operation, `insert_with`:
 //! update a key by **merging** the new value with the old via a function `f`. The merge `f`
-//! (collision resolution) is the **only freedom** ([`merge_is_the_only_freedom`] in the Lean);
+//! (collision resolution) is the **only freedom** (`merge_is_the_only_freedom` in the Lean);
 //! the four standard "structures" are this one operation under the trinity of merges (+ the
 //! self-referential loop):
 //!
@@ -46,7 +46,7 @@ where
     m.get(k).cloned().unwrap_or_default()
 }
 
-/// The trinity of merges (+ the loop). Pass one of these as `f` to [`insert_with`]; each is
+/// The trinity of merges (+ the loop). Pass one of these as `f` to `insert_with`; each is
 /// one face of the same operation (`HashTrinity` `merge_NB`/`merge_B`/`merge_BU`/`merge_loop`).
 pub mod merge {
     /// **NB (0): the idempotent merge** — presence; once in, in. → **Set**.
