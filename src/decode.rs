@@ -26,6 +26,7 @@
 
 use crate::lm::CharLm;
 use crate::model::VOCAB;
+use crate::trinity::insert_with;
 use std::collections::HashMap;
 
 /// CTC blank index (must match `ctc::BLANK` and the `model` vocab).
@@ -117,6 +118,20 @@ impl Pp {
     fn total(&self) -> f32 {
         logaddexp(self.b, self.nb)
     }
+    /// The **B/U Accumulator** merge — combine two prefix-probabilities by log-sum-exp per
+    /// field (`HashTrinity.merge_BU`, the monoid is `logaddexp`; identity = `Pp::zero`, so
+    /// "absent = default" holds). The beam's `next` map is `insert_with(Pp::combine)`.
+    fn combine(new: Pp, old: Pp) -> Pp {
+        Pp {
+            b: logaddexp(new.b, old.b),
+            nb: logaddexp(new.nb, old.nb),
+        }
+    }
+}
+impl Default for Pp {
+    fn default() -> Self {
+        Pp::zero()
+    }
 }
 
 /// Prefix trie: every prefix is a node; the empty prefix is [`Trie::ROOT`].
@@ -125,6 +140,8 @@ impl Pp {
 struct Trie {
     parent: Vec<u32>,
     label: Vec<u32>, // edge label into this node; unused for ROOT
+    /// The **Graph** face (the 4th): `(parent, label) → child id` — the adjacency, interned so
+    /// "extend prefix by label" is one keyed GET (`HashTrinity.graph_edge`).
     children: HashMap<(u32, u32), u32>,
 }
 impl Trie {
@@ -290,19 +307,23 @@ fn decode_inner(
                 Some(trie.label_of(node) as usize)
             };
 
-            // (1) emit blank → same node, ends in blank.
-            let e = next.entry(node).or_insert_with(Pp::zero);
-            e.b = logaddexp(e.b, total + lp[BLANK]);
-            // (2) repeat the last label → same node, ends non-blank.
-            if let Some(last) = last {
-                e.nb = logaddexp(e.nb, pp.nb + lp[last]);
-            }
+            // (1) emit blank → ends in blank; (2) repeat the last label → ends non-blank.
+            // Both stay at `node`: one B/U merge of the staying mass into the same key.
+            let stay = Pp {
+                b: total + lp[BLANK],
+                nb: match last {
+                    Some(last) => pp.nb + lp[last],
+                    None => f32::NEG_INFINITY,
+                },
+            };
+            insert_with(&mut next, Pp::combine, node, stay);
 
-            // (3) extend by each active non-blank label c → child node.
+            // (3) extend by each active non-blank label c → child node (non-blank mass only).
             for &c in active {
                 let child = trie.child(node, c as u32);
                 // First time this edge is taken, score the new char under the LM and fold it
                 // into the child's accumulated LM score (parent's + α·log P_lm(c|history) + β).
+                // `lm_acc` is the B (Map) face — memoize-if-absent per node.
                 if let Some(f) = lm {
                     if !lm_acc.contains_key(&child) {
                         let hist = trie.tail(node, f.lm.order().saturating_sub(1));
@@ -317,8 +338,7 @@ fn decode_inner(
                 } else {
                     total + lp[c]
                 };
-                let e = next.entry(child).or_insert_with(Pp::zero);
-                e.nb = logaddexp(e.nb, add);
+                insert_with(&mut next, Pp::combine, child, Pp { b: f32::NEG_INFINITY, nb: add });
             }
         }
 
