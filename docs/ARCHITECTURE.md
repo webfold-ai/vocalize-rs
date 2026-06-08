@@ -22,8 +22,6 @@ flowchart TD
     RAW["raw transcript"] --> REF
     REF["collapse refiner<br/>voice commands + spoken corrections<br/>(~2 µs, one pass, no LLM)"] --> DOC
     DOC["text / running document"]
-    REF -.->|"optional, slow path"| LLM["LLM sidecar<br/>summaries (refine.rs)"]
-    LLM -.-> DOC
 
     classDef hot fill:#0b3,stroke:#070,color:#fff;
     class ENG,REF hot;
@@ -184,9 +182,10 @@ flowchart LR
   `wait no I meant X` / `make that Y` / `I mean Z` / `actually, W` (corrections).
 - Filler-safe: bare "actually" (e.g. "I actually agree") is *not* a correction; only the comma form
   triggers. (Next depth: frequency/chord-matched cancellation so bare "actually" resolves by *type*.)
-- An **optional** LLM sidecar (`src/refine.rs`) exists for *summaries* — a persistent local process
-  spoken to over a JSON line protocol (same pattern as the mic recorder). It is off by default;
-  corrections never need it.
+- There is **no LLM** in this path. An earlier prototype prompted a local language model to "fix the
+  transcript" — seconds per commit, nondeterministic — and was removed: a correction is a *resolution*
+  (a collapse), not a generation. Higher-level structuring (summaries) is a Path-native collapse to be
+  built, not a 70-B-parameter oracle prompt.
 
 See [DESIGN-VS-LEGACY.md §4](DESIGN-VS-LEGACY.md) for why this beats the cloud "ramble→structured" LLM.
 
@@ -263,7 +262,7 @@ flowchart TD
 | `engine.rs` | 841 | `SttEngine` trait + all engine impls |
 | `model.rs` / `rotor.rs` / `scan.rs` / `ctc.rs` | 800/155/199/210 | custom diagonal-SSM + CTC acoustic model (research) |
 | `commands.rs` | 375 | **the collapse refiner** (commands + spoken corrections) |
-| `refine.rs` | 339 | optional LLM sidecar seam (summaries) |
+| `trinity.rs` | 131 | the hashmap trinity primitive (`HashTrinity` mirror) — names the merge faces |
 | `dsp.rs` / `whisper_mel.rs` | 261/257 | log-mel frontends |
 | `audio.rs` / `mic.rs` | 183/165 | audio decode (16 kHz mono) / mic capture (spawn recorder) |
 | `vnni.rs` / `q4_0.rs` | 274/456 | AVX-VNNI INT8 matmul / Q4_0 quant kernels (the substrate) |

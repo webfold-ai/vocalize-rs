@@ -85,7 +85,7 @@ fn main() -> anyhow::Result<()> {
             "--model" | "--stream-bench" | "--mic-chunk-ms" | "--whisper-dir"
             | "--parakeet-dir" | "--parakeet-variant"
             | "--parakeet-att-left" | "--parakeet-att-right"
-            | "--parakeet-quant" | "--llm" => i += 2,
+            | "--parakeet-quant" => i += 2,
             a if a.starts_with("--") => i += 1,
             a => {
                 wav = Some(a.to_string());
@@ -248,12 +248,7 @@ fn main() -> anyhow::Result<()> {
     if let Some(chunk_ms) = stream_bench_ms {
         run_stream_bench(eng.as_mut(), wav.as_deref().unwrap_or("samples/jfk.wav"), chunk_ms)
     } else if mic {
-        // The LLM refinement sidecar (corrections + summaries) is spawned only for live
-        // dictation, and only if configured: `--llm "<cmd>"` or $VOCALIZE_LLM_CMD (e.g.
-        // "gguf-compare serve models/smollm"). Absent → a NullRefiner, dictation unchanged.
-        let llm_cmd = arg_val("--llm").or_else(|| std::env::var("VOCALIZE_LLM_CMD").ok());
-        let mut refiner = vocalize::refine::from_command(llm_cmd.as_deref());
-        run_mic(eng.as_mut(), mic_chunk_ms, refiner.as_mut())
+        run_mic(eng.as_mut(), mic_chunk_ms)
     } else {
         run_file(eng.as_mut(), wav.as_deref().unwrap_or("samples/jfk.wav"))
     }
@@ -384,20 +379,13 @@ fn oneline(s: &str) -> String {
 /// second [Enter] stops the session and commits the utterance (append words, or apply a
 /// voice command). Ctrl-C quits. Chunk size sets the partial-display cadence (default
 /// 50 ms); whisper additionally re-decodes the buffer ~every 0.7 s of new audio.
-fn run_mic(
-    eng: &mut dyn SttEngine,
-    chunk_ms: usize,
-    refiner: &mut dyn vocalize::refine::Refiner,
-) -> anyhow::Result<()> {
+fn run_mic(eng: &mut dyn SttEngine, chunk_ms: usize) -> anyhow::Result<()> {
     use std::io::BufRead;
     use vocalize::commands::{apply_transcript, TextBuffer};
     use vocalize::mic;
 
     println!("Input:  via {} (no audio lib linked)", mic::backend_name()?);
     println!("Chunk:  {chunk_ms} ms");
-    if refiner.available() {
-        println!("LLM:    on (corrections + summaries applied on commit)");
-    }
     println!("\nToggle dictation:  [Enter] starts a live session · the transcript updates as");
     println!("you speak · [Enter] again stops and commits · Ctrl-C quits.");
     println!("Voice commands on commit: \"scratch that\", \"new line\", \"cap that\", …\n");
@@ -466,34 +454,10 @@ fn run_mic(
         let utter = utterance.trim();
         println!("\r\x1b[2K   heard ({secs:.1}s, {rt:.0}× rt): {utter:?}");
 
-        // Rule-based voice commands first (fast, deterministic): "scratch that",
-        // "scratch everything", "new line", … applied inline at their point in the stream.
+        // The collapse refiner: voice commands + spoken corrections ("scratch that",
+        // "scratch everything", "wait no I meant…", "make that…") resolved inline in one pass
+        // (commands.rs), ~2 µs, no model. The dictation collapses to the resolved intent.
         apply_transcript(&mut doc, utter);
-
-        // Then, if an LLM sidecar is available, refine on commit. CPU generation latency
-        // makes this a per-utterance step (not per-word): apply natural-language
-        // corrections ("actually, I meant…", "wait no") over the document, then derive a
-        // short running summary. Any failure leaves the rule-based text untouched.
-        if refiner.available() {
-            if let Some(corrected) = refiner.correct(&doc.text, "") {
-                let corrected = corrected.trim();
-                if !corrected.is_empty() && corrected != doc.text {
-                    doc.text = corrected.to_string();
-                }
-            }
-            println!("   📝 {:?}", doc.text);
-            // A summary of one sentence is noise — only summarize once there's substance.
-            if doc.text.split_whitespace().count() >= 12 {
-                if let Some(summary) = refiner.summarize(&doc.text) {
-                    let summary = summary.trim();
-                    if !summary.is_empty() {
-                        println!("   📋 {summary}");
-                    }
-                }
-            }
-            println!();
-        } else {
-            println!("   📝 {:?}\n", doc.text);
-        }
+        println!("   📝 {:?}\n", doc.text);
     }
 }

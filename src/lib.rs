@@ -23,9 +23,6 @@ pub mod ffi;
 pub mod lm;
 pub mod mic;
 pub mod model;
-/// LLM refinement seam: intent corrections + summaries via a persistent sidecar process
-/// (no LLM linked into vocalize — it spawns one and speaks a JSON line protocol).
-pub mod refine;
 pub mod rotor;
 pub mod scan;
 pub mod streaming;

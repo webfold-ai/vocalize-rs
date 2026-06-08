@@ -64,8 +64,9 @@ prompt you hand to a 70-billion-parameter oracle in someone else's datacenter. T
 deterministic operator is not a downgrade from the LLM — it's the *correct shape* of the problem.
 
 > A real backward step earlier in development was bolting a local LLM sidecar onto corrections: it
-> added a 1–2 s pause per commit and gave worse results than the µs collapse. The LLM seam survives
-> only for *summaries* (`refine.rs`), off by default.
+> added a 1–2 s pause per commit and gave worse results than the µs collapse. It was **removed
+> entirely** — the collapse is the only correction path. Higher-level structuring (summaries) will be
+> a Path-native collapse, not a language-model prompt.
 
 ---
 
