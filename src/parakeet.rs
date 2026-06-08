@@ -138,7 +138,12 @@ impl ParakeetConfig {
         has_tdt: true,
         has_ctc: false,
         joint_prefix: "joint_",
-        xscaling: true,
+        // parakeet.cpp's reference 600m-tdt leaves xscaling at its default
+        // (false): the subsampling output is NOT multiplied by sqrt(d_model).
+        // With it true we inject a 32× DC scale that drowns the per-frame
+        // signal — the encoder collapses to a near-flat "silence" (std ~0.04)
+        // and the TDT joint sees no usable acoustic deviation.
+        xscaling: false,
         // v2 English TDT has no biases on encoder linear layers.
         encoder_no_bias: true,
     };
@@ -199,6 +204,40 @@ impl ParakeetConfig {
     /// 110m: 256 × (80 / 8) = 2560.  600m: 256 × (128 / 8) = 4096.
     pub const fn subsampling_proj_in(&self) -> usize {
         self.subsampling_channels * (self.n_mels / self.subsample_factor)
+    }
+
+    /// Pick the matching known config by inspecting a few discriminating
+    /// tensors — the checkpoint self-describes, so the host (FFI/JNI) needs no
+    /// `--variant` menu (axiom XXI). Discriminators, in order:
+    ///   * `ctc_decoder_.proj_` present → the hybrid TDT-CTC **110m** (the only
+    ///     size with a CTC tower).
+    ///   * else the `joint_` prefix (all 0.6b). A `joint_.duration_proj_` head
+    ///     means TDT; its `joint_.label_proj_` row count is the vocab size —
+    ///     8193 ⇒ multilingual **v3**, else English **v2**.
+    ///   * a `joint_.out_proj_` with no duration head ⇒ pure **RNNT-0.6b**.
+    pub fn detect(st: &SafeTensors) -> Result<Self> {
+        let has = |name: &str| st.tensor(name).is_ok();
+        if has("ctc_decoder_.proj_.weight") {
+            return Ok(Self::TDT_CTC_110M);
+        }
+        if has("joint_.duration_proj_.weight") {
+            let vocab = st
+                .tensor("joint_.label_proj_.weight")
+                .map_err(|e| anyhow!("detect: missing joint_.label_proj_.weight: {e}"))?
+                .shape()[0];
+            return Ok(if vocab >= 8193 {
+                Self::TDT_600M_V3
+            } else {
+                Self::TDT_600M_V2_EN
+            });
+        }
+        if has("joint_.out_proj_.weight") {
+            return Ok(Self::RNNT_600M);
+        }
+        bail!(
+            "detect: unrecognised parakeet checkpoint \
+             (no ctc_decoder_, joint_.duration_proj_, or joint_.out_proj_ tensor)"
+        )
     }
 }
 
@@ -508,13 +547,31 @@ impl Parakeet {
         Self::load_with_config(path, ParakeetConfig::TDT_CTC_110M)
     }
 
+    /// Load and auto-detect the architecture from the checkpoint itself
+    /// (`ParakeetConfig::detect`) — the entry point hosts use when they don't
+    /// know which size they were handed (the JNI/FFI parakeet constructor).
+    pub fn load_auto(path: &str) -> Result<Self> {
+        let mmap = map_ro(path)?;
+        let st = SafeTensors::deserialize(&mmap).with_context(|| format!("parse {path}"))?;
+        let cfg = ParakeetConfig::detect(&st)
+            .with_context(|| format!("detect parakeet config from {path}"))?;
+        Self::load_from_st(st, cfg)
+    }
+
     /// Load with an explicit config — choose `TDT_CTC_110M`, `TDT_600M_V3`,
     /// or `RNNT_600M` from `ParakeetConfig`'s associated consts, or build a
     /// custom one.  Validates every tensor shape against the config; a shape
     /// mismatch surfaces as a typed error from `read_f32`.
     pub fn load_with_config(path: &str, cfg: ParakeetConfig) -> Result<Self> {
-        let bytes = std::fs::read(path).with_context(|| format!("read {path}"))?;
-        let st = SafeTensors::deserialize(&bytes).with_context(|| format!("parse {path}"))?;
+        let mmap = map_ro(path)?;
+        let st = SafeTensors::deserialize(&mmap).with_context(|| format!("parse {path}"))?;
+        Self::load_from_st(st, cfg)
+    }
+
+    /// Build the model from an already-deserialised `SafeTensors` view. Shared
+    /// by `load_with_config` (explicit) and `load_auto` (detected) so the file
+    /// is mmap'd and parsed exactly once.
+    fn load_from_st(st: SafeTensors, cfg: ParakeetConfig) -> Result<Self> {
         let c = cfg.subsampling_channels;
 
         // ── subsampling stem ──
@@ -622,6 +679,17 @@ impl Parakeet {
 // ════════════════════════════════════════════════════════════════════════════
 // Loader helpers
 // ════════════════════════════════════════════════════════════════════════════
+
+/// Map a checkpoint read-only. The returned `Mmap` derefs to `&[u8]` for
+/// `SafeTensors::deserialize`; tensor reads then fault pages in from the page
+/// cache on demand (the hash.rs ① coordinate GET — the file *is* the store, no
+/// 2.5 GB heap copy), and the pages stay reclaimable instead of pinned in RSS.
+fn map_ro(path: &str) -> Result<memmap2::Mmap> {
+    let file = std::fs::File::open(path).with_context(|| format!("open {path}"))?;
+    // SAFETY: the file is opened read-only and not mutated for the borrow's
+    // lifetime; `SafeTensors` only reads the mapping. Standard safetensors mmap.
+    unsafe { memmap2::Mmap::map(&file) }.with_context(|| format!("mmap {path}"))
+}
 
 fn read_f32(st: &SafeTensors, name: &str, expect_shape: &[usize]) -> Result<Vec<f32>> {
     let t = st.tensor(name).map_err(|e| anyhow!("missing tensor {name}: {e}"))?;
@@ -927,7 +995,7 @@ pub fn parakeet_logmel(signal: &[f32]) -> Vec<Vec<f32>> {
 /// Same as [`parakeet_logmel`] but with an explicit mel-bin count — needed
 /// for the 600m-v3 multilingual variant (128 bins instead of 80).
 pub fn parakeet_logmel_n(signal: &[f32], n_mels: usize) -> Vec<Vec<f32>> {
-    let fe = crate::dsp::MelFrontend::new_16k_mels(n_mels);
+    let fe = crate::dsp::MelFrontend::new_16k_mels_nemo(n_mels);
     let mut x = fe.logmel(signal);
     let t = x.len();
     if t == 0 {
@@ -1016,8 +1084,29 @@ impl Parakeet {
         let pos_emb = sinusoidal_pos_emb_xl(t_seq, d_model);
 
         // ── 3. N × Conformer block ──
-        for layer in &self.layers {
+        let diag = std::env::var("PARAKEET_DIAG").as_deref() == Ok("1");
+        if diag {
+            let mam = |v: &[f32]| v.iter().map(|x| x.abs()).sum::<f32>() / v.len().max(1) as f32;
+            for (li, layer) in self.layers.iter().enumerate() {
+                let n = &layer.final_norm;
+                eprintln!(
+                    "    [norm] layer {li:2}  final_norm γ |mean| {:.4}  β |mean| {:.4}",
+                    mam(&n.w), mam(&n.b)
+                );
+            }
+            eprintln!(
+                "    [enc] post-subsample+xscale  std {:.4}  cross-frame(sound) {:.4}",
+                diag_std(&x), diag_cross_frame_std(&x)
+            );
+        }
+        for (li, layer) in self.layers.iter().enumerate() {
             x = self.forward_conformer_block(x, layer, &pos_emb);
+            if diag {
+                eprintln!(
+                    "    [enc] after layer {li:2}  std {:.4}  cross-frame(sound) {:.4}",
+                    diag_std(&x), diag_cross_frame_std(&x)
+                );
+            }
         }
         x
     }
@@ -1324,6 +1413,14 @@ pub fn tdt_greedy_decode(model: &Parakeet, enc: &[Vec<f32>]) -> Vec<u32> {
                 let v = enc_t[k] + pred_t[k];
                 joint[k] = if v > 0.0 { v } else { 0.0 };
             }
+            if std::env::var("PARAKEET_DIAG").as_deref() == Ok("1") && t < 3 && _sym == 0 {
+                let mam = |v: &[f32]| v.iter().map(|x| x.abs()).sum::<f32>() / v.len().max(1) as f32;
+                let nz = joint.iter().filter(|&&v| v > 0.0).count();
+                eprintln!(
+                    "    [joint] t={t} |enc_t| {:.4}  |pred_t| {:.4}  |h_top| {:.4}  survive-relu {}/{}",
+                    mam(enc_t), mam(&pred_t), mam(h_top), nz, joint_dim
+                );
+            }
             model.tdt_joint.label_proj.frame(&joint, &mut label_logits);
             // Duration head only exists in TDT configs; pure RNNT stays on
             // the current frame after a non-blank emit (the inner symbol
@@ -1600,6 +1697,48 @@ fn add_residual(a: &[Vec<f32>], b: &[Vec<f32>]) -> Vec<Vec<f32>> {
         .collect()
 }
 
+fn diag_std(x: &[Vec<f32>]) -> f32 {
+    let n: usize = x.iter().map(|r| r.len()).sum();
+    if n == 0 {
+        return 0.0;
+    }
+    let mut s = 0.0f64;
+    let mut ss = 0.0f64;
+    for r in x {
+        for &v in r {
+            s += v as f64;
+            ss += (v as f64) * (v as f64);
+        }
+    }
+    let mean = s / n as f64;
+    ((ss / n as f64 - mean * mean).max(0.0)).sqrt() as f32
+}
+
+/// The "sound": per-feature std ACROSS FRAMES, averaged over features. This is
+/// the strum — how much one frame differs from the next. If it collapses toward
+/// 0 the chord has gone silent (every frame identical → the drag's U over-damped
+/// the per-frame deviation), even if the within-frame `diag_std` looks healthy.
+fn diag_cross_frame_std(x: &[Vec<f32>]) -> f32 {
+    if x.is_empty() || x[0].is_empty() {
+        return 0.0;
+    }
+    let t = x.len();
+    let d = x[0].len();
+    let mut acc = 0.0f64;
+    for j in 0..d {
+        let mut s = 0.0f64;
+        let mut ss = 0.0f64;
+        for row in x {
+            let v = row[j] as f64;
+            s += v;
+            ss += v * v;
+        }
+        let mean = s / t as f64;
+        acc += (ss / t as f64 - mean * mean).max(0.0).sqrt();
+    }
+    (acc / d as f64) as f32
+}
+
 fn add_scaled_residual(a: &[Vec<f32>], b: &[Vec<f32>], scale: f32) -> Vec<Vec<f32>> {
     a.iter()
         .zip(b)
@@ -1762,6 +1901,8 @@ fn conv_module_forward(c: &ConvBlock, x: &[Vec<f32>], kernel: usize) -> Vec<Vec<
 /// Produces `Q + pos_bias_u` content-attention `Q·K^T` plus `Q + pos_bias_v`
 /// positional-attention `Q·P^T` (with relative-shift to align), softmax over
 /// the sum, weighted V, output projection.
+static ATTN_DIAG_CALL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 fn relpos_mha(
     attn: &AttnBlock,
     x: &[Vec<f32>],
@@ -1773,6 +1914,12 @@ fn relpos_mha(
     let t = x.len();
     let d = n_heads * head_dim;
     let scale = (head_dim as f32).sqrt().recip();
+    let diag_attn = std::env::var("PARAKEET_DIAG").as_deref() == Ok("1");
+    let call_idx = if diag_attn {
+        ATTN_DIAG_CALL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    } else {
+        usize::MAX
+    };
 
     let xn = attn.norm.apply(x);
     // Q/K/V/pos_proj are independent matmuls over the same input.  Run them
@@ -1800,6 +1947,7 @@ fn relpos_mha(
             let mut scores = vec![0.0f32; t];
             let mut pos_scores = vec![0.0f32; pos_len];
             let mut head_out = vec![vec![0.0f32; head_dim]; t];
+            let mut maxw_sum = 0.0f64;
             for ti in 0..t {
                 let qi = &q_all[ti][off..off + head_dim];
                 for j in 0..head_dim {
@@ -1831,6 +1979,10 @@ fn relpos_mha(
                 // Vectorised stable softmax: in-place exp(s - max), returns sum.
                 let sum = crate::whisper_rotor::softmax_smes_pub(&mut scores, max_s);
                 let inv = if sum > 0.0 { 1.0 / sum } else { 0.0 };
+                if diag_attn && call_idx < 2 && h == 0 {
+                    let mw = scores.iter().copied().fold(f32::MIN, f32::max) * inv;
+                    maxw_sum += mw as f64;
+                }
                 // WV: head_out[ti] = Σ_ks (scores[ks] * inv) * v_all[ks][head_slice].
                 let o_ti = &mut head_out[ti];
                 for ks in 0..t {
@@ -1838,6 +1990,12 @@ fn relpos_mha(
                     let vv = &v_all[ks][off..off + head_dim];
                     crate::whisper_rotor::axpy_f32_pub(w, vv, o_ti, head_dim);
                 }
+            }
+            if diag_attn && call_idx < 2 && h == 0 {
+                eprintln!(
+                    "    [attn] call {call_idx} head0 mean max-weight {:.4}  (uniform={:.4}, t={t})",
+                    maxw_sum / t as f64, 1.0 / t as f64
+                );
             }
             head_out
         })

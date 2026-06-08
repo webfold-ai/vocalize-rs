@@ -1026,8 +1026,10 @@ impl ParakeetEncoderGpu {
         Ok(Self { cfg, dev, k, subsampling, layers, ctc })
     }
 
-    /// Full encoder forward: mel `[T_mel, n_mels]` → `[T_post_sub, d_model]`.
-    pub fn encode(&self, mel: &[Vec<f32>]) -> Result<Vec<Vec<f32>>> {
+    /// Encoder forward leaving the output on device. Internal sharing
+    /// point for `encode()` (host copy) and `encode_and_ctc_argmax()` (CTC
+    /// head + argmax on device).
+    pub fn encode_device(&self, mel: &[Vec<f32>]) -> Result<(CudaSlice<f32>, usize)> {
         let cfg = self.cfg;
         let t_mel = mel.len();
         let f_mel = cfg.n_mels;
@@ -1296,13 +1298,70 @@ impl ParakeetEncoderGpu {
             std::mem::swap(&mut x, &mut xn_t);
         }
 
-        // Wait, then copy back to host.
+        // Caller decides whether to host-copy or chain on device.
         self.dev.synchronize()?;
-        let host = self.dev.dtoh_sync_copy(&x)?;
-        let out: Vec<Vec<f32>> = host.chunks(d_model).map(|c| c.to_vec()).collect();
-        // Silence unused warnings for buffers that aren't reused after the loop.
         let _ = (xn, q, kk, vv, p_all, attn_out, attn_out_proj, h_ffn, h_ffn_out,
                  conv_pw1, conv_glu, conv_dw, conv_out, x_in, act_f16);
-        Ok(out)
+        Ok((x, t))
     }
+
+    /// Full encoder forward: mel `[T_mel, n_mels]` → `[T_post_sub, d_model]`.
+    /// Wraps `encode_device` with a host copy.
+    pub fn encode(&self, mel: &[Vec<f32>]) -> Result<Vec<Vec<f32>>> {
+        let d_model = self.cfg.d_model;
+        let (x, _t) = self.encode_device(mel)?;
+        let host = self.dev.dtoh_sync_copy(&x)?;
+        Ok(host.chunks(d_model).map(|c| c.to_vec()).collect())
+    }
+
+    /// End-to-end on-device transcribe via CTC: encoder forward → CTC linear
+    /// (TC GEMM) → per-frame argmax → host copy of the token IDs only.
+    /// The caller does the (tiny) CTC collapse + detokenise on host.
+    pub fn encode_and_ctc_argmax(&self, mel: &[Vec<f32>]) -> Result<Vec<u32>> {
+        let d_model = self.cfg.d_model;
+        let vocab = self.cfg.vocab_size;
+        let ctc = self.ctc.as_ref()
+            .ok_or_else(|| anyhow!("CTC head not present in this config"))?;
+
+        // Encoder stays on device.
+        let (enc, t_post) = self.encode_device(mel)?;
+
+        // CTC head: linear [d_model → vocab] via TC GEMM.
+        let mut logits: CudaSlice<f32> = self.dev.alloc_zeros::<f32>(t_post * vocab)?;
+        let mut act_f16: CudaSlice<u16> = self.dev.alloc_zeros::<u16>(t_post * d_model)?;
+        self.tc_linear(&mut logits, &enc, &mut act_f16, &ctc.proj_w, &ctc.proj_b, t_post, vocab, d_model)?;
+
+        // argmax_row → [t_post] i32; copy back.
+        let mut argmax: CudaSlice<i32> = self.dev.alloc_zeros::<i32>(t_post)?;
+        unsafe {
+            self.k.f_argmax_row.clone().launch(
+                LaunchConfig {
+                    grid_dim: (t_post as u32, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+                (&mut argmax, &logits, t_post as i32, vocab as i32),
+            )?;
+        }
+        self.dev.synchronize()?;
+        let host: Vec<i32> = self.dev.dtoh_sync_copy(&argmax)?;
+        let _ = act_f16;
+        Ok(host.into_iter().map(|i| i as u32).collect())
+    }
+}
+
+/// CTC greedy collapse: given per-frame argmax labels, drop blanks and
+/// collapse consecutive duplicates. Same semantics as
+/// `crate::parakeet::ctc_greedy_decode` but operating on label IDs
+/// rather than logits (so the argmax can live on device).
+pub fn ctc_collapse(labels: &[u32], blank_id: u32) -> Vec<u32> {
+    let mut last = u32::MAX;
+    let mut out = Vec::with_capacity(labels.len() / 4);
+    for &id in labels {
+        if id != blank_id && id != last {
+            out.push(id);
+        }
+        last = id;
+    }
+    out
 }

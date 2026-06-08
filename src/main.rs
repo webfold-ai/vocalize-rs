@@ -1,12 +1,15 @@
 //! vocalize CLI.
 //!
 //!   cargo run --release -- speech.flac                        # any audio (flac/mp3/ogg/wav → 16 kHz)
-//!   cargo run --release -- --mic                              # live dictation (streaming)
-//!   cargo run --release -- --model m.safetensors speech.wav   # explicit checkpoint (file, batch)
-//!   cargo run --release -- --model m.safetensors --mic        # explicit checkpoint, streaming
+//!   cargo run --release -- --mic                              # live dictation
+//!   cargo run --release -- --ssm --model m.safetensors a.wav  # custom rotor-SSM checkpoint (research)
 //!
-//! Runs the sovereign rotor SSM (candle/whisper removed). The checkpoint comes from `--model`,
-//! else $VOCALIZE_MODEL, defaulting to models/rotor.safetensors. Streaming for `--mic`, batch for files.
+//! Default engine is **parakeet** (NVIDIA Parakeet TDT-CTC-110m on vocalize's pure-Rust INT8+AVX2
+//! backbone): non-autoregressive — the audio collapses to tokens in one parallel pass, no decoder
+//! loop, no 30s window — and the same engine shipping on mobile (vocalize-keyboard). `vocalize
+//! file.wav` and `vocalize --mic` just work. Fallbacks: `--whisper-rotor` (whisper-tiny.en
+//! reexpression, autoregressive), `--ssm`/`--model <ckpt>` (the custom rotor SSM). Parakeet
+//! modifiers: `--parakeet-streaming` (frame-incremental), `--parakeet-ctc`, `--parakeet-variant`.
 
 use std::io::Write;
 use std::time::Instant;
@@ -39,9 +42,9 @@ fn main() -> anyhow::Result<()> {
     // (cache-aware encoder + streaming TDT). Quality is somewhat degraded on
     // the 110m / 600m offline-trained weights vs --parakeet (batch) but
     // partial transcripts surface as audio arrives. See docs/streaming-parakeet.md.
+    // parakeet is the default spine, so a bare `--parakeet` is a no-op; the modifier flags below
+    // (`--parakeet-streaming` → frame-incremental engine, `--parakeet-ctc` → CTC head) still apply.
     let use_parakeet_streaming = args.iter().any(|a| a == "--parakeet-streaming");
-    let use_parakeet = use_parakeet_streaming
-        || args.iter().any(|a| a == "--parakeet" || a == "--parakeet-ctc");
     let parakeet_use_ctc = args.iter().any(|a| a == "--parakeet-ctc");
     let parakeet_variant = arg_val("--parakeet-variant")
         .unwrap_or_else(|| "110m".to_string());
@@ -82,7 +85,7 @@ fn main() -> anyhow::Result<()> {
             "--model" | "--stream-bench" | "--mic-chunk-ms" | "--whisper-dir"
             | "--parakeet-dir" | "--parakeet-variant"
             | "--parakeet-att-left" | "--parakeet-att-right"
-            | "--parakeet-quant" => i += 2,
+            | "--parakeet-quant" | "--llm" => i += 2,
             a if a.starts_with("--") => i += 1,
             a => {
                 wav = Some(a.to_string());
@@ -202,14 +205,23 @@ fn main() -> anyhow::Result<()> {
         Ok(Box::new(AcousticEngine::load(&ckpt)?) as Box<dyn SttEngine>)
     });
 
-    let key: EngineKey = if use_parakeet {
-        "parakeet"
-    } else if use_whisper_rotor {
+    // Engine selection. The default spine is **parakeet** — non-autoregressive (the audio
+    // collapses to tokens in one parallel pass, no autoregressive decoder loop), the same engine
+    // shipping on mobile (vocalize-keyboard). It's the architecture: speed to the answer, not the
+    // 30s-window staircase. whisper-tiny.en (autoregressive batch) is an opt-in fallback via
+    // `--whisper-rotor`; the custom rotor SSM via `--ssm` / `--model <ckpt>`. The parakeet
+    // variant/decoder/streaming flags (`--parakeet-*`) are honored via the ctx either way.
+    let use_ssm = args.iter().any(|a| a == "--ssm") || model_ckpt.is_some();
+    let key: EngineKey = if use_whisper_rotor {
         "whisper-rotor"
-    } else if mic || stream_bench_ms.is_some() {
-        "rotor-ssm-streaming"
+    } else if use_ssm {
+        if mic || stream_bench_ms.is_some() {
+            "rotor-ssm-streaming"
+        } else {
+            "rotor-ssm-batch"
+        }
     } else {
-        "rotor-ssm-batch"
+        "parakeet"
     };
     let ctx = EngineCtx {
         model_ckpt: model_ckpt.clone(),
@@ -236,7 +248,12 @@ fn main() -> anyhow::Result<()> {
     if let Some(chunk_ms) = stream_bench_ms {
         run_stream_bench(eng.as_mut(), wav.as_deref().unwrap_or("samples/jfk.wav"), chunk_ms)
     } else if mic {
-        run_mic(eng.as_mut(), mic_chunk_ms)
+        // The LLM refinement sidecar (corrections + summaries) is spawned only for live
+        // dictation, and only if configured: `--llm "<cmd>"` or $VOCALIZE_LLM_CMD (e.g.
+        // "gguf-compare serve models/smollm"). Absent → a NullRefiner, dictation unchanged.
+        let llm_cmd = arg_val("--llm").or_else(|| std::env::var("VOCALIZE_LLM_CMD").ok());
+        let mut refiner = vocalize::refine::from_command(llm_cmd.as_deref());
+        run_mic(eng.as_mut(), mic_chunk_ms, refiner.as_mut())
     } else {
         run_file(eng.as_mut(), wav.as_deref().unwrap_or("samples/jfk.wav"))
     }
@@ -355,60 +372,128 @@ fn run_file(eng: &mut dyn SttEngine, path: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Live microphone dictation: speak and the partial transcript updates in place
-/// every `chunk_ms` of wall time. Press Enter to commit the current utterance —
-/// then either append the words to the document or apply a voice command. Chunk
-/// size directly controls user-perceived dictation latency (default 50 ms ⇒
-/// ≈ 51 ms latency on the INT8 + AVX2 + Rayon path).
-fn run_mic(eng: &mut dyn SttEngine, chunk_ms: usize) -> anyhow::Result<()> {
-    use vocalize::commands::{parse_command, TextBuffer};
+/// Collapse newlines so a multi-line preview (from "new line" / "new paragraph"
+/// commands) still fits the single, in-place mic status line.
+fn oneline(s: &str) -> String {
+    s.replace("\n\n", " ¶ ").replace('\n', " ↵ ")
+}
+
+/// Live microphone dictation, **toggle-style**. From idle, [Enter] starts a dictation
+/// session; the transcript updates live as you speak — frame-incrementally for the SSM,
+/// or via a throttled non-destructive re-decode for whisper (utterance-at-a-time). A
+/// second [Enter] stops the session and commits the utterance (append words, or apply a
+/// voice command). Ctrl-C quits. Chunk size sets the partial-display cadence (default
+/// 50 ms); whisper additionally re-decodes the buffer ~every 0.7 s of new audio.
+fn run_mic(
+    eng: &mut dyn SttEngine,
+    chunk_ms: usize,
+    refiner: &mut dyn vocalize::refine::Refiner,
+) -> anyhow::Result<()> {
+    use std::io::BufRead;
+    use vocalize::commands::{apply_transcript, TextBuffer};
     use vocalize::mic;
 
     println!("Input:  via {} (no audio lib linked)", mic::backend_name()?);
-    println!("Chunk:  {chunk_ms} ms (≈ {chunk_ms} ms dictation latency on this hardware)");
-    println!("\nLive dictation. Speak — partial transcript appears as you talk.");
-    println!("[Enter] to commit the utterance · Ctrl-C to quit");
-    println!("Voice commands: \"scratch that\", \"new line\", \"cap that\", …\n");
+    println!("Chunk:  {chunk_ms} ms");
+    if refiner.available() {
+        println!("LLM:    on (corrections + summaries applied on commit)");
+    }
+    println!("\nToggle dictation:  [Enter] starts a live session · the transcript updates as");
+    println!("you speak · [Enter] again stops and commits · Ctrl-C quits.");
+    println!("Voice commands on commit: \"scratch that\", \"new line\", \"cap that\", …\n");
 
     let chunk_samples = (chunk_ms * 16_000) / 1_000;
+    // Whisper isn't frame-incremental, so to feel "live" we re-decode the growing
+    // buffer at most ~every 0.7 s of new audio. Frame-incremental engines (the SSM)
+    // skip this and update every chunk straight from `push_audio`.
+    const DECODE_EVERY: usize = (16_000 * 7) / 10;
     let mut doc = TextBuffer::new();
     loop {
-        mic::prompt("🎙  ");
+        // ── Toggle ON: park on stdin until [Enter] begins a session. Nothing
+        //    records until the user opts in — the toggle, not an always-on gate. ──
+        mic::prompt("⏸  idle — [Enter] to start dictating ");
+        {
+            let mut line = String::new();
+            std::io::stdin().lock().read_line(&mut line)?;
+        }
+        eng.reset();
+        println!("🎙  listening — speak now · [Enter] to stop");
+
         let t0 = Instant::now();
-        let mut partial = String::new();
+        let mut shown = String::new();
         let mut sample_count = 0usize;
-        // Closure borrows `eng` mutably for the whole streaming call; after the
-        // recorder stops, `eng` is free again for `finalize()`. Each chunk arrives
-        // every `chunk_ms` of wall time, processed in <3 ms, partial reprinted in
-        // place over the same line via `\r`.
+        let mut since_decode = 0usize;
+        // ── Toggle OFF: `record_streaming` returns on the *next* [Enter]. Each chunk
+        //    accumulates into the engine; we re-decode the session transcript (whisper
+        //    `partial()` throttled, or the SSM's per-chunk `push_audio`) and apply voice
+        //    commands over a *clone* of the committed doc — so the live line shows the
+        //    edited text, not raw ASR ("scratch that" deletes a word as you speak).
+        //    Re-applying the whole transcript onto a fresh clone each time is idempotent,
+        //    so a re-decode that still contains "scratch that" never double-applies.
+        //    The closure holds `eng` mutably only for this call; `finalize()` is free
+        //    again once recording stops. ──
         mic::record_streaming(chunk_samples, |samples| {
             sample_count += samples.len();
-            let p = eng.push_audio(samples);
-            if !p.is_empty() && p != partial {
-                partial = p.clone();
-                print!("\r🎙  {p}                              ");
+            since_decode += samples.len();
+            let inc = eng.push_audio(samples);
+            let transcript = if !inc.is_empty() {
+                inc // frame-incremental engine: full running transcript
+            } else if since_decode >= DECODE_EVERY {
+                since_decode = 0;
+                eng.partial() // utterance-at-a-time engine: re-decode the buffer
+            } else {
+                return;
+            };
+            let mut preview = doc.clone();
+            apply_transcript(&mut preview, transcript.trim());
+            if preview.text != shown {
+                shown = preview.text.clone();
+                // Erase the whole line (preview can shrink on "scratch" or gain
+                // newlines) and reprint the committed-so-far document, collapsing
+                // newlines to a marker so it stays on one line.
+                print!("\r\x1b[2K🎙  {}", oneline(&shown));
                 let _ = std::io::stdout().flush();
             }
         })?;
+
         let secs = sample_count as f32 / 16_000.0;
         if secs < 0.2 {
-            println!("\r(too short, skipped)            ");
+            println!("\r\x1b[2K(too short, skipped)");
             continue;
         }
         let utterance = eng.finalize();
         let rt = secs / t0.elapsed().as_secs_f32();
         let utter = utterance.trim();
-        println!("\r   heard ({secs:.1}s, {rt:.0}× rt): {utter:?}                    ");
+        println!("\r\x1b[2K   heard ({secs:.1}s, {rt:.0}× rt): {utter:?}");
 
-        // A whole-utterance voice command edits the document; otherwise append words.
-        if let Some(cmd) = parse_command(utter) {
-            doc.apply(&cmd);
-            println!("   · command: {cmd:?}");
-        } else {
-            for w in utter.split_whitespace() {
-                doc.push_word(w);
+        // Rule-based voice commands first (fast, deterministic): "scratch that",
+        // "scratch everything", "new line", … applied inline at their point in the stream.
+        apply_transcript(&mut doc, utter);
+
+        // Then, if an LLM sidecar is available, refine on commit. CPU generation latency
+        // makes this a per-utterance step (not per-word): apply natural-language
+        // corrections ("actually, I meant…", "wait no") over the document, then derive a
+        // short running summary. Any failure leaves the rule-based text untouched.
+        if refiner.available() {
+            if let Some(corrected) = refiner.correct(&doc.text, "") {
+                let corrected = corrected.trim();
+                if !corrected.is_empty() && corrected != doc.text {
+                    doc.text = corrected.to_string();
+                }
             }
+            println!("   📝 {:?}", doc.text);
+            // A summary of one sentence is noise — only summarize once there's substance.
+            if doc.text.split_whitespace().count() >= 12 {
+                if let Some(summary) = refiner.summarize(&doc.text) {
+                    let summary = summary.trim();
+                    if !summary.is_empty() {
+                        println!("   📋 {summary}");
+                    }
+                }
+            }
+            println!();
+        } else {
+            println!("   📝 {:?}\n", doc.text);
         }
-        println!("   📝 {:?}\n", doc.text);
     }
 }

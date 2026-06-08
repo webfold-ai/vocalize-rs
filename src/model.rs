@@ -192,6 +192,22 @@ impl Affine {
     /// packed through the whole SIMD reduction.
     pub(crate) fn frame(&self, x: &[f32], out: &mut [f32]) {
         let n = self.in_dim;
+        // aarch64 dotprod GET: quantise the activation to i8 once, then `sdot`
+        // (i8×i8) per row — the ARM metal's bulk multiply-accumulate, twin of x86
+        // VNNI. Real dot, no +128 correction. ~4-16× the scalar walk; `dotprod`
+        // is on every ARMv8.2+ core (incl. the phone).
+        #[cfg(target_arch = "aarch64")]
+        {
+            if std::arch::is_aarch64_feature_detected!("dotprod") {
+                let (x_i8, x_scale, _sum) = crate::vnni::quantise_row_i8(x);
+                for o in 0..self.out_dim {
+                    let row = &self.w_i8[o * n..(o + 1) * n];
+                    let acc = unsafe { crate::vnni::dot_i8_i8_sdot(row.as_ptr(), x_i8.as_ptr(), n) };
+                    out[o] = (acc as f32) * self.scale[o] * x_scale + self.b[o];
+                }
+                return;
+            }
+        }
         for o in 0..self.out_dim {
             let row = &self.w_i8[o * n..(o + 1) * n];
             let s = self.scale[o];

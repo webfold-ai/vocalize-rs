@@ -31,6 +31,10 @@ transcode = { path = "../transcode" }
 serde_json = "1"
 # Read trained checkpoints at inference without pulling candle into the runtime path.
 safetensors = "0.4"
+# mmap large checkpoints (the 0.6b parakeet is 2.5 GB f32) so tensor bytes are a
+# coordinate GET into the file's page cache, not a heap copy — keeps load-time
+# RSS flat (~the INT8 model) instead of spiking +2.5 GB, which matters on phones.
+memmap2 = "0.9"
 # Data-parallel the per-clip CTC forward-backward across the minibatch (CTC is compute-
 # bound, so this scales — unlike the bandwidth-bound scan). Already in the tree via candle.
 rayon = "1"
@@ -45,6 +49,9 @@ lto = "thin"
 [lib]
 name = "vocalize"
 path = "src/lib.rs"
+# `lib` (rlib) for the bins/tests; `cdylib` for the C-ABI shared library that the
+# Android keyboard's JNI layer loads (libvocalize.so). See src/ffi.rs.
+crate-type = ["lib", "cdylib"]
 
 [[bin]]
 name = "vocalize"

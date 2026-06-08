@@ -1107,7 +1107,10 @@ fn softmax_attn(attn: &AttnHeads, x: &[Vec<f32>], causal: bool) -> Vec<Vec<f32>>
     // per-ti inside the parallel loop (cheap, T quantisations total).
     // VPDPBUSD does 32 lanes per call; head_dim=64 → 2 calls per dot,
     // replacing 8 f32 FMAs per dot in the previous AVX2 path.
+    #[cfg(target_arch = "x86_64")]
     let vnni_available = std::is_x86_feature_detected!("avxvnni");
+    #[cfg(not(target_arch = "x86_64"))]
+    let vnni_available = false; // VNNI is x86-only; portable path on aarch64/Android.
     let mut k_quant_per_head: Vec<KHeadQuant> = Vec::new();
     if vnni_available {
         k_quant_per_head = (0..n_heads)
@@ -1273,8 +1276,11 @@ impl WhisperRotor {
         let head_dim = self.cfg.head_dim;
         let t_enc = enc_out.len();
         let mut k_q_per_head = Vec::with_capacity(n_layers);
+        #[cfg(target_arch = "x86_64")]
         let vnni_available =
             std::is_x86_feature_detected!("avxvnni") && head_dim == 64;
+        #[cfg(not(target_arch = "x86_64"))]
+        let vnni_available = false; // VNNI is x86-only; portable path on aarch64/Android.
         for li in 0..n_layers {
             if vnni_available {
                 let per_head: Vec<KHeadQuant> = (0..n_heads)

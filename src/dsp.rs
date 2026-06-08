@@ -50,6 +50,35 @@ impl MelFrontend {
         }
     }
 
+    /// NeMo/parakeet featurizer: identical STFT (400/160/512, Hann) but a
+    /// **librosa-faithful** mel filterbank — fractional bin edges, slaney mel
+    /// scale, slaney area-norm. The legacy [`mel_filterbank`] snaps every
+    /// triangle edge to an integer FFT bin, which is tolerable at 80 mels but
+    /// collapses adjacent triangles into degenerate/empty filters at 128 mels
+    /// (more filters than the 31.25 Hz bin spacing resolves) — dead strings in
+    /// the chord. The trained SSM rotor keeps the legacy bank via `new_16k*`;
+    /// parakeet uses this so its input matches the NeMo distribution it learned.
+    pub fn new_16k_mels_nemo(n_mels: usize) -> Self {
+        let sample_rate = 16_000.0;
+        let frame_len = 400;
+        let hop_len = 160;
+        let n_fft = 512;
+        let n_mfcc = 13;
+        let window = hann(frame_len);
+        let mel_fb = mel_filterbank_librosa(n_mels, n_fft, sample_rate, 0.0, 8_000.0);
+        Self {
+            sample_rate,
+            frame_len,
+            hop_len,
+            n_fft,
+            n_mels,
+            n_mfcc,
+            window,
+            mel_fb,
+            cmvn: None,
+        }
+    }
+
     /// Install global CMVN stats (per mel channel) so `logmel` normalizes its output.
     pub fn set_cmvn(&mut self, mean: Vec<f32>, inv_std: Vec<f32>) {
         self.cmvn = Some((mean, inv_std));
@@ -158,6 +187,64 @@ fn mel_filterbank(n_mels: usize, n_fft: usize, sr: f32, fmin: f32, fmax: f32) ->
             for b in c..r {
                 fb[m][b] = (r - b) as f32 / (r - c) as f32;
             }
+        }
+    }
+    fb
+}
+
+// ── librosa-faithful mel scale + filterbank (NeMo/parakeet path) ──
+// Slaney mel: linear below 1 kHz (66.67 Hz/mel), log-spaced above.
+
+fn hz_to_mel_slaney(f: f32) -> f32 {
+    let f_sp = 200.0 / 3.0;
+    let min_log_hz = 1000.0f32;
+    let min_log_mel = min_log_hz / f_sp; // 15.0
+    let logstep = (6.4f32).ln() / 27.0;
+    if f >= min_log_hz {
+        min_log_mel + (f / min_log_hz).ln() / logstep
+    } else {
+        f / f_sp
+    }
+}
+
+fn mel_to_hz_slaney(m: f32) -> f32 {
+    let f_sp = 200.0 / 3.0;
+    let min_log_hz = 1000.0f32;
+    let min_log_mel = min_log_hz / f_sp; // 15.0
+    let logstep = (6.4f32).ln() / 27.0;
+    if m >= min_log_mel {
+        min_log_hz * ((m - min_log_mel) * logstep).exp()
+    } else {
+        f_sp * m
+    }
+}
+
+/// librosa `filters.mel(htk=False, norm='slaney')`: triangles with **fractional**
+/// Hz edges (no integer-bin snapping → no degenerate filters at high mel counts)
+/// and slaney area normalisation. The slaney norm is washed out by the parakeet
+/// path's per-feature mean/std normalisation, but the fractional edges + slaney
+/// mel scale fix the filter SHAPE, which per-feature norm cannot.
+fn mel_filterbank_librosa(n_mels: usize, n_fft: usize, sr: f32, fmin: f32, fmax: f32) -> Vec<Vec<f32>> {
+    let n_bins = n_fft / 2 + 1;
+    let fft_freqs: Vec<f32> = (0..n_bins).map(|b| b as f32 * sr / n_fft as f32).collect();
+    let (m_min, m_max) = (hz_to_mel_slaney(fmin), hz_to_mel_slaney(fmax));
+    // n_mels + 2 mel points, linspace in mel, mapped back to Hz (fractional).
+    let hz_pts: Vec<f32> = (0..n_mels + 2)
+        .map(|i| {
+            let m = m_min + (m_max - m_min) * i as f32 / (n_mels as f32 + 1.0);
+            mel_to_hz_slaney(m)
+        })
+        .collect();
+    let mut fb = vec![vec![0.0f32; n_bins]; n_mels];
+    for m in 0..n_mels {
+        let (lo, ce, hi) = (hz_pts[m], hz_pts[m + 1], hz_pts[m + 2]);
+        let enorm = 2.0 / (hi - lo); // slaney area norm
+        for b in 0..n_bins {
+            let f = fft_freqs[b];
+            // librosa's vectorised triangle: min(up-ramp, down-ramp), clamped ≥0.
+            let lower = (f - lo) / (ce - lo);
+            let upper = (hi - f) / (hi - ce);
+            fb[m][b] = lower.min(upper).max(0.0) * enorm;
         }
     }
     fb

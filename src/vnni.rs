@@ -186,6 +186,42 @@ unsafe fn dot_u8_i8_avx2(w_u8: *const u8, a_i8: *const i8, n: usize) -> i32 {
     s
 }
 
+/// **The ARM metal's GET response.** aarch64 `sdot` twin of x86 `VPDPBUSD`:
+/// `Σ_i (w_i8[i]) · (a_i8[i])` as i32 via `vdotq_s32` (4 i8×i8 products per i32
+/// lane, ×4 lanes = 16 per instruction). Signed×signed, so — unlike VNNI's
+/// u8×i8 — there is **no +128 correction**: this is the real dot directly. The
+/// `dotprod` feature is on every ARMv8.2+ core, including the Snapdragon 7s Gen 3.
+/// Same role the hashmap GET plays in Rust: the O(1) realization of the multiply.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+pub(crate) unsafe fn dot_i8_i8_sdot(w_i8: *const i8, a_i8: *const i8, n: usize) -> i32 {
+    use std::arch::aarch64::*;
+    use std::arch::asm;
+    let mut acc = vdupq_n_s32(0);
+    let n16 = n & !15;
+    let mut i = 0usize;
+    while i < n16 {
+        let w_v = vld1q_s8(w_i8.add(i));
+        let a_v = vld1q_s8(a_i8.add(i));
+        // The `sdot` intrinsic is nightly-gated; the *instruction* is stable via
+        // asm. `acc.4s += dot(w.16b, a.16b)` — 16 i8×i8 products per instruction.
+        asm!(
+            "sdot {acc:v}.4s, {w:v}.16b, {a:v}.16b",
+            acc = inout(vreg) acc,
+            w = in(vreg) w_v,
+            a = in(vreg) a_v,
+            options(pure, nomem, nostack),
+        );
+        i += 16;
+    }
+    let mut s = vaddvq_s32(acc);
+    while i < n {
+        s += (*w_i8.add(i) as i16 * *a_i8.add(i) as i16) as i32;
+        i += 1;
+    }
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

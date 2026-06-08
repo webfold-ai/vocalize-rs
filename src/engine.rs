@@ -11,6 +11,14 @@ pub trait SttEngine {
     /// End of utterance → stabilized final transcript.
     fn finalize(&mut self) -> String;
     fn reset(&mut self);
+    /// Non-destructive live partial of the audio buffered so far. Frame-incremental
+    /// engines (the SSM) already surface partials through `push_audio`, so they keep
+    /// the default no-op. Utterance-at-a-time engines (whisper) override this to
+    /// re-decode the growing buffer, giving the mic loop a live-updating transcript
+    /// without consuming the buffer (`finalize` still produces the authoritative text).
+    fn partial(&mut self) -> String {
+        String::new()
+    }
 }
 
 /// Frontend-only: buffers audio, runs the DSP frontend on finalize. Useful for
@@ -278,6 +286,9 @@ impl WhisperRotorEngine {
     pub fn load_from_dir(model_dir: &str) -> anyhow::Result<Self> {
         let mut model =
             crate::whisper_rotor::WhisperRotor::load(&format!("{model_dir}/model.safetensors"))?;
+        // VNNI is an x86-only path; the macro itself only exists on x86. On other
+        // targets (aarch64/Android) this compiles out and the portable path runs.
+        #[cfg(target_arch = "x86_64")]
         if std::is_x86_feature_detected!("avxvnni") {
             model.use_vnni();
         }
@@ -315,6 +326,20 @@ impl SttEngine for WhisperRotorEngine {
         // partials in this version. We buffer; finalize transcribes.
         self.buf.extend_from_slice(samples);
         String::new()
+    }
+    fn partial(&mut self) -> String {
+        // Live partial: re-decode the growing buffer without consuming it, so the
+        // mic loop can show an updating transcript while the user is still speaking.
+        // Caches are intentionally not populated here — a partial fires on every
+        // growth step, and the per-buffer encoder output is large; finalize re-decodes
+        // the final buffer authoritatively. ~1 mel-frame minimum (1 600 samples).
+        if self.buf.len() < 1_600 {
+            return String::new();
+        }
+        let feats = self.mel.logmel(&self.buf);
+        let enc = self.model.encode(&feats);
+        self.model
+            .transcribe_from_encoder(&enc, &self.bpe, self.max_new_tokens)
     }
     fn finalize(&mut self) -> String {
         if self.buf.len() < 1_600 {
@@ -394,8 +419,16 @@ pub struct ParakeetStreamingEngine {
 }
 
 impl ParakeetStreamingEngine {
+    /// Auto-detecting load — the checkpoint self-describes its architecture
+    /// (110m / 600m-v2 / 600m-v3 / rnnt-0.6b) via `ParakeetConfig::detect`, so
+    /// the host (FFI/JNI) passes only a directory, no variant flag. Full
+    /// left context, no right look-ahead — the on-device defaults.
     pub fn load_from_dir(model_dir: &str) -> anyhow::Result<Self> {
-        Self::load_from_dir_with_config(model_dir, crate::parakeet::ParakeetConfig::TDT_CTC_110M)
+        let model = std::sync::Arc::new(crate::parakeet::Parakeet::load_auto(&format!(
+            "{model_dir}/model.safetensors"
+        ))?);
+        let vocab = crate::parakeet::ParakeetVocab::load(&format!("{model_dir}/vocab.txt"))?;
+        Ok(Self::from_model(model, vocab, usize::MAX, 0))
     }
 
     pub fn load_from_dir_with_config(
@@ -423,9 +456,20 @@ impl ParakeetStreamingEngine {
             cfg,
         )?);
         let vocab = crate::parakeet::ParakeetVocab::load(&format!("{model_dir}/vocab.txt"))?;
+        Ok(Self::from_model(model, vocab, att_left, att_right))
+    }
+
+    /// Assemble the streaming engine around an already-loaded model + vocab.
+    /// Shared by the auto-detecting and explicit-config loaders.
+    fn from_model(
+        model: std::sync::Arc<crate::parakeet::Parakeet>,
+        vocab: crate::parakeet::ParakeetVocab,
+        att_left: usize,
+        att_right: usize,
+    ) -> Self {
         let enc_cache = crate::parakeet::EncoderCache::new(&model.cfg, att_left, att_right);
         let tdt_state = crate::parakeet::TdtStreamingState::new(&model.cfg);
-        Ok(Self {
+        Self {
             model,
             vocab,
             audio_buf: Vec::new(),
@@ -434,7 +478,7 @@ impl ParakeetStreamingEngine {
             tdt_state,
             pending_post_sub: Vec::new(),
             transcript: String::new(),
-        })
+        }
     }
 
     /// Append a chunk of new post-subsampling encoder frames to the cache,
@@ -671,10 +715,37 @@ impl ParakeetEngine {
 
 impl SttEngine for ParakeetEngine {
     fn push_audio(&mut self, samples: &[f32]) -> String {
-        // Parakeet, like whisper, needs the full utterance before encoding —
-        // no incremental partials in this version. Buffer; finalize transcribes.
+        // Parakeet (batch) needs the full utterance before encoding — no per-chunk
+        // incremental partials here. Buffer; `partial()` re-decodes for the live view,
+        // `finalize` transcribes. (True frame-incremental streaming is the separate
+        // `ParakeetStreamingEngine`, via `--parakeet-streaming`.)
         self.buf.extend_from_slice(samples);
         String::new()
+    }
+    fn partial(&mut self) -> String {
+        // Live re-decode for the mic loop: encode the buffered audio non-destructively.
+        // Parakeet is fast (RTF ~0.05), so re-decoding the growing buffer ~every 0.7 s feels
+        // live; `finalize` still produces the authoritative text. <~0.1 s → too few frames.
+        if self.buf.len() < 1_600 {
+            return String::new();
+        }
+        let mel = crate::parakeet::parakeet_logmel_n(&self.buf, self.model.cfg.n_mels);
+        let enc = self.model.encode(&mel);
+        match self.decoder {
+            ParakeetDecoder::Tdt => {
+                let tokens = crate::parakeet::tdt_greedy_decode(&self.model, &enc);
+                self.vocab.decode(&tokens)
+            }
+            ParakeetDecoder::Ctc => {
+                let Some(ctc) = self.model.ctc.as_ref() else {
+                    return String::new();
+                };
+                let logits = ctc.proj.apply(&enc);
+                let tokens =
+                    crate::parakeet::ctc_greedy_decode(&logits, self.model.cfg.blank_id);
+                self.vocab.decode(&tokens)
+            }
+        }
     }
     fn finalize(&mut self) -> String {
         // Under ~0.1 s of audio → not enough mel frames after 8× downsample

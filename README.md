@@ -3,30 +3,40 @@
 Local, real-time, **pure-Rust** speech-to-text dictation for Linux. CPU-only, no cloud
 dependencies. Alternative to Wispr Flow / OpenWhispr, aimed at small + fast + private.
 
-## Status — transcribes for real
+## Status — production STT, on-device
 
-The whole inference stack is Rust (no Python, no PyTorch/ONNX). Real transcription runs
-today via Whisper tiny.en loaded into [Candle](https://github.com/huggingface/candle) on
-CPU. On an i5-1340P the JFK clip (11 s) decodes in ~1.3 s — **~8.5× realtime, RTF 0.12**.
+The whole inference stack is **pure Rust** — no Python, no PyTorch/ONNX, no candle, no GPU, **no
+linked audio library**. The default engine is **parakeet** (NVIDIA Parakeet TDT-CTC-110m on an
+INT8+AVX2 backbone): *non-autoregressive* — the audio collapses to tokens in one parallel pass, no
+decoder loop, no 30-second window. The same Rust core ships on **mobile** (`../vocalize-keyboard`, a
+FUTO-keyboard fork — long-form structured notes + diarization, offline). whisper-tiny.en is an opt-in
+fallback (`--whisper-rotor`).
 
 ```
 $ cargo run --release -- samples/jfk.wav
-Transcribed 11.00s of audio in 1287 ms  →  8.5x realtime (RTF 0.117).
+Model:  parakeet-tdt-ctc-110m (TDT path)
+Transcribed 11.00s of audio in 506 ms  →  21.8x realtime (RTF 0.046).
 Transcript:
-  "And so my fellow Americans ask not what your country can do for you
-   ask what you can do for your country"
+  "And so my fellow Americans, ask not what your country can do for you. Ask what you can do for your country."
 ```
+
+> **Architecture & design:** [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — what it is and how it
+> works, with system diagrams · [docs/DESIGN-VS-LEGACY.md](docs/DESIGN-VS-LEGACY.md) — the choices vs
+> legacy ASR/ML, point by point.
+
+| Engine | Model | Decode | State |
+|---|---|---|---|
+| `parakeet` (default) | NVIDIA Parakeet TDT-CTC 110m / 0.6b | **non-autoregressive** (TDT / CTC) | ✅ production (desktop + mobile) |
+| `--whisper-rotor` | whisper-tiny.en (OpenAI weights) | autoregressive | ✅ fallback |
+| `--ssm` / `--model` | custom diagonal-SSM + CTC, O(1)/step | frame-incremental streaming | ⚙️ research (trainable, our own arch) |
 
 | Module | What it does | State |
 |---|---|---|
-| `whisper` | Whisper tiny.en inference in Candle (encoder→decoder, greedy, no-timestamps), pure Rust, CPU | ✅ **transcribes** |
-| `dsp` | log-mel / MFCC frontend (real FFT, no matmul) | ✅ real |
-| `audio` | WAV loader → 16 kHz mono (downmix + resample), synthetic signal | ✅ real |
-| `mic` | live capture by spawning a system recorder (pw-record/arecord/…) — **no audio lib linked** | ✅ real |
-| `streaming` | LocalAgreement self-revision (commit stable prefix, revise the tail) | ✅ real |
-| `commands` | voice-command editing — "scratch that", "new line", "cap that", … | ✅ real (tested) |
-| `engine` | `SttEngine` trait; `WhisperEngine` (real) + `AcousticEngine` (custom SSM, below) | ✅ real |
-| `model` | a custom diagonal-**SSM** + CTC acoustic model (O(1) state/step) — *our own* arch | ⚠️ random-init |
+| `parakeet` | FastConformer encoder + TDT/CTC heads (the default engine) | ✅ |
+| `commands` | the **collapse refiner** — voice commands + spoken corrections, ~2 µs, no LLM | ✅ tested |
+| `dsp` / `audio` | log-mel frontend (real FFT, no matmul) · decode any audio → 16 kHz mono | ✅ |
+| `mic` | live capture by spawning a system recorder (pw-record/arecord/…) — **no audio lib linked** | ✅ |
+| `engine` | `SttEngine` trait + all engines, selected via a HashMap dispatch | ✅ |
 
 ## Get the model (one-time, ~154 MB, not committed)
 
