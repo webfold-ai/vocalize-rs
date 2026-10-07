@@ -425,13 +425,21 @@ pub fn ctc_beam_decode_naive(logits: &[Vec<f32>], beam_width: usize) -> String {
         let mut next: HashMap<Vec<usize>, Pp> = HashMap::new();
         for (prefix, pp) in &beams {
             let total = pp.total();
-            {
-                let e = next.entry(prefix.clone()).or_insert_with(Pp::zero);
-                e.b = logaddexp(e.b, total + lp[BLANK]);
-            }
+            // Blank-extend: accumulate into the `b` face (B/U merge = logaddexp).
+            insert_with(
+                &mut next,
+                Pp::combine,
+                prefix.clone(),
+                Pp { b: total + lp[BLANK], nb: f32::NEG_INFINITY },
+            );
             if let Some(&last) = prefix.last() {
-                let e = next.entry(prefix.clone()).or_insert_with(Pp::zero);
-                e.nb = logaddexp(e.nb, pp.nb + lp[last]);
+                // Repeat last label: accumulate into `nb`.
+                insert_with(
+                    &mut next,
+                    Pp::combine,
+                    prefix.clone(),
+                    Pp { b: f32::NEG_INFINITY, nb: pp.nb + lp[last] },
+                );
             }
             for c in 1..VOCAB {
                 let mut np = prefix.clone();
@@ -441,8 +449,13 @@ pub fn ctc_beam_decode_naive(logits: &[Vec<f32>], beam_width: usize) -> String {
                 } else {
                     total + lp[c]
                 };
-                let e = next.entry(np).or_insert_with(Pp::zero);
-                e.nb = logaddexp(e.nb, add);
+                // Emit new label `c`: accumulate into the extended prefix's `nb`.
+                insert_with(
+                    &mut next,
+                    Pp::combine,
+                    np,
+                    Pp { b: f32::NEG_INFINITY, nb: add },
+                );
             }
         }
         let mut survivors: Vec<(Vec<usize>, Pp)> = next.into_iter().collect();

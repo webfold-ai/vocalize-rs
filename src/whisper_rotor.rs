@@ -1781,7 +1781,7 @@ impl DecoderAttnCache {
     /// Record an (input, output) pair from a calibration pass.
     pub fn record(&mut self, layer: usize, row: &[f32], output: Vec<f32>) {
         let key = quantise_row_i16(row);
-        self.table.insert((layer, key), output);
+        crate::trinity::insert_with(&mut self.table, crate::trinity::merge::b, (layer, key), output);
     }
 
     /// Look up; bumps hits/misses counter for empirical measurement.
@@ -1853,7 +1853,7 @@ impl DecoderAttnCache {
                 value.push(f32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()));
                 pos += 4;
             }
-            table.insert((layer, key), value);
+            crate::trinity::insert_with(&mut table, crate::trinity::merge::b, (layer, key), value);
         }
         Ok(Self {
             table,

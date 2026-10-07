@@ -1084,29 +1084,8 @@ impl Parakeet {
         let pos_emb = sinusoidal_pos_emb_xl(t_seq, d_model);
 
         // ── 3. N × Conformer block ──
-        let diag = std::env::var("PARAKEET_DIAG").as_deref() == Ok("1");
-        if diag {
-            let mam = |v: &[f32]| v.iter().map(|x| x.abs()).sum::<f32>() / v.len().max(1) as f32;
-            for (li, layer) in self.layers.iter().enumerate() {
-                let n = &layer.final_norm;
-                eprintln!(
-                    "    [norm] layer {li:2}  final_norm γ |mean| {:.4}  β |mean| {:.4}",
-                    mam(&n.w), mam(&n.b)
-                );
-            }
-            eprintln!(
-                "    [enc] post-subsample+xscale  std {:.4}  cross-frame(sound) {:.4}",
-                diag_std(&x), diag_cross_frame_std(&x)
-            );
-        }
-        for (li, layer) in self.layers.iter().enumerate() {
+        for layer in &self.layers {
             x = self.forward_conformer_block(x, layer, &pos_emb);
-            if diag {
-                eprintln!(
-                    "    [enc] after layer {li:2}  std {:.4}  cross-frame(sound) {:.4}",
-                    diag_std(&x), diag_cross_frame_std(&x)
-                );
-            }
         }
         x
     }
@@ -1413,14 +1392,6 @@ pub fn tdt_greedy_decode(model: &Parakeet, enc: &[Vec<f32>]) -> Vec<u32> {
                 let v = enc_t[k] + pred_t[k];
                 joint[k] = if v > 0.0 { v } else { 0.0 };
             }
-            if std::env::var("PARAKEET_DIAG").as_deref() == Ok("1") && t < 3 && _sym == 0 {
-                let mam = |v: &[f32]| v.iter().map(|x| x.abs()).sum::<f32>() / v.len().max(1) as f32;
-                let nz = joint.iter().filter(|&&v| v > 0.0).count();
-                eprintln!(
-                    "    [joint] t={t} |enc_t| {:.4}  |pred_t| {:.4}  |h_top| {:.4}  survive-relu {}/{}",
-                    mam(enc_t), mam(&pred_t), mam(h_top), nz, joint_dim
-                );
-            }
             model.tdt_joint.label_proj.frame(&joint, &mut label_logits);
             // Duration head only exists in TDT configs; pure RNNT stays on
             // the current frame after a non-blank emit (the inner symbol
@@ -1697,48 +1668,6 @@ fn add_residual(a: &[Vec<f32>], b: &[Vec<f32>]) -> Vec<Vec<f32>> {
         .collect()
 }
 
-fn diag_std(x: &[Vec<f32>]) -> f32 {
-    let n: usize = x.iter().map(|r| r.len()).sum();
-    if n == 0 {
-        return 0.0;
-    }
-    let mut s = 0.0f64;
-    let mut ss = 0.0f64;
-    for r in x {
-        for &v in r {
-            s += v as f64;
-            ss += (v as f64) * (v as f64);
-        }
-    }
-    let mean = s / n as f64;
-    ((ss / n as f64 - mean * mean).max(0.0)).sqrt() as f32
-}
-
-/// The "sound": per-feature std ACROSS FRAMES, averaged over features. This is
-/// the strum — how much one frame differs from the next. If it collapses toward
-/// 0 the chord has gone silent (every frame identical → the drag's U over-damped
-/// the per-frame deviation), even if the within-frame `diag_std` looks healthy.
-fn diag_cross_frame_std(x: &[Vec<f32>]) -> f32 {
-    if x.is_empty() || x[0].is_empty() {
-        return 0.0;
-    }
-    let t = x.len();
-    let d = x[0].len();
-    let mut acc = 0.0f64;
-    for j in 0..d {
-        let mut s = 0.0f64;
-        let mut ss = 0.0f64;
-        for row in x {
-            let v = row[j] as f64;
-            s += v;
-            ss += v * v;
-        }
-        let mean = s / t as f64;
-        acc += (ss / t as f64 - mean * mean).max(0.0).sqrt();
-    }
-    (acc / d as f64) as f32
-}
-
 fn add_scaled_residual(a: &[Vec<f32>], b: &[Vec<f32>], scale: f32) -> Vec<Vec<f32>> {
     a.iter()
         .zip(b)
@@ -1901,8 +1830,6 @@ fn conv_module_forward(c: &ConvBlock, x: &[Vec<f32>], kernel: usize) -> Vec<Vec<
 /// Produces `Q + pos_bias_u` content-attention `Q·K^T` plus `Q + pos_bias_v`
 /// positional-attention `Q·P^T` (with relative-shift to align), softmax over
 /// the sum, weighted V, output projection.
-static ATTN_DIAG_CALL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
 fn relpos_mha(
     attn: &AttnBlock,
     x: &[Vec<f32>],
@@ -1914,12 +1841,6 @@ fn relpos_mha(
     let t = x.len();
     let d = n_heads * head_dim;
     let scale = (head_dim as f32).sqrt().recip();
-    let diag_attn = std::env::var("PARAKEET_DIAG").as_deref() == Ok("1");
-    let call_idx = if diag_attn {
-        ATTN_DIAG_CALL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    } else {
-        usize::MAX
-    };
 
     let xn = attn.norm.apply(x);
     // Q/K/V/pos_proj are independent matmuls over the same input.  Run them
@@ -1947,7 +1868,6 @@ fn relpos_mha(
             let mut scores = vec![0.0f32; t];
             let mut pos_scores = vec![0.0f32; pos_len];
             let mut head_out = vec![vec![0.0f32; head_dim]; t];
-            let mut maxw_sum = 0.0f64;
             for ti in 0..t {
                 let qi = &q_all[ti][off..off + head_dim];
                 for j in 0..head_dim {
@@ -1979,10 +1899,6 @@ fn relpos_mha(
                 // Vectorised stable softmax: in-place exp(s - max), returns sum.
                 let sum = crate::whisper_rotor::softmax_smes_pub(&mut scores, max_s);
                 let inv = if sum > 0.0 { 1.0 / sum } else { 0.0 };
-                if diag_attn && call_idx < 2 && h == 0 {
-                    let mw = scores.iter().copied().fold(f32::MIN, f32::max) * inv;
-                    maxw_sum += mw as f64;
-                }
                 // WV: head_out[ti] = Σ_ks (scores[ks] * inv) * v_all[ks][head_slice].
                 let o_ti = &mut head_out[ti];
                 for ks in 0..t {
@@ -1990,12 +1906,6 @@ fn relpos_mha(
                     let vv = &v_all[ks][off..off + head_dim];
                     crate::whisper_rotor::axpy_f32_pub(w, vv, o_ti, head_dim);
                 }
-            }
-            if diag_attn && call_idx < 2 && h == 0 {
-                eprintln!(
-                    "    [attn] call {call_idx} head0 mean max-weight {:.4}  (uniform={:.4}, t={t})",
-                    maxw_sum / t as f64, 1.0 / t as f64
-                );
             }
             head_out
         })

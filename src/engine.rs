@@ -258,20 +258,6 @@ pub struct WhisperRotorEngine {
     /// the *engine* sees a different request shape (push_audio → finalize
     /// pairs) so caching at this layer also serves push-audio replays.
     transcript_cache: std::collections::HashMap<u64, String>,
-    /// **Decoder per-step attention HashMap (stub, for γ̂⇄W substitute).**
-    /// The framework-load-bearing version: per (layer, quantised input row)
-    /// → output row of self-attention. Populated during a softmax calibration
-    /// pass; consumed at inference as the lookup-table replacement for the
-    /// `softmax(QK^T)V` evaluation. This is the platonic form of attention
-    /// per `[[feedback-off-throne-needs-off-throne-weights]]` — the recovery
-    /// substrate for the spinor decoder. NOT YET POPULATED OR CONSUMED;
-    /// shape recorded here so the design seam is visible. Real population
-    /// needs: a calibration audio corpus, a quantisation scheme for f32
-    /// rows (i16 per dim at ~1e-3 resolution), and a fall-through to
-    /// softmax compute on cache miss. Separate commit when we take it.
-    #[allow(dead_code)]
-    decoder_attn_cache:
-        std::collections::HashMap<(usize, Vec<i16>), Vec<f32>>,
 }
 
 impl WhisperRotorEngine {
@@ -300,7 +286,6 @@ impl WhisperRotorEngine {
             max_new_tokens: 224,
             encoder_cache: std::collections::HashMap::new(),
             transcript_cache: std::collections::HashMap::new(),
-            decoder_attn_cache: std::collections::HashMap::new(),
         })
     }
 }
@@ -364,10 +349,10 @@ impl SttEngine for WhisperRotorEngine {
             let t = self
                 .model
                 .transcribe_from_encoder(&enc, &self.bpe, self.max_new_tokens);
-            self.encoder_cache.insert(key, enc);
+            crate::trinity::insert_with(&mut self.encoder_cache, crate::trinity::merge::b, key, enc);
             t
         };
-        self.transcript_cache.insert(key, text.clone());
+        crate::trinity::insert_with(&mut self.transcript_cache, crate::trinity::merge::b, key, text.clone());
         text
     }
     fn reset(&mut self) {

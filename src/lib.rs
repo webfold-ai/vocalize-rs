@@ -66,3 +66,31 @@ pub mod parakeet;
 /// `gpu` feature; default build stays pure-CPU.
 #[cfg(feature = "gpu")]
 pub mod parakeet_gpu;
+
+// ── voicefold floor (feature `cloud`) ─────────────────────────────────────
+#[cfg(feature = "cloud")]
+mod json;
+
+/// Provider-agnostic LLM client — OpenAI `chat/completions` / `audio/speech`
+/// over `hashtrinity::sync` (the same HTTP/TLS transport S3's sync path
+/// uses). Presets: the fold's own local `servefold`, Kimi K3 (Moonshot),
+/// Z AI, MiniMax, or any OpenAI-compatible `base_url`. No signature needed —
+/// plain `Bearer` for the hosted providers, none for self-host.
+#[cfg(feature = "cloud")]
+pub mod llm;
+
+/// minutes-style memory: minutes/frontmatter records, full-token inverted
+/// index over `trinity::Table`. Search + recall, no external deps.
+#[cfg(feature = "cloud")]
+pub mod memory;
+
+/// The HTTP floor — OpenAI-compatible `/v1/*` + `/mcp` on bedtock's Router.
+#[cfg(feature = "cloud")]
+pub mod serve;
+
+/// MCP server over stdio (JSON-RPC 2.0).
+#[cfg(feature = "cloud")]
+pub mod mcp;
+
+#[cfg(feature = "verdict")]
+pub mod voice_intent;
