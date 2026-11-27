@@ -37,7 +37,9 @@ half = { version = "2", optional = true }
 # ffmpeg on the same hardware; OGG/m4a-AAC are not supported by transcode yet —
 # those formats are rare in STT corpora, so we drop them to kill the symphonia
 # dep entirely.
-transcode = { path = "../transcode" }
+# Pinned to webfold-ai/transcode at 5965f185: a git source, not the sibling checkout the
+# path pointed at (DEP-1: a path that leaves the repository builds only on one machine).
+transcode = { git = "https://github.com/webfold-ai/transcode", rev = "5965f185f679bff4299fc6de873332a45e5273a0" }
 
 serde_json = "1"
 # Read trained checkpoints at inference without pulling candle into the runtime path.
@@ -61,7 +63,10 @@ hashtrinity = { git = "https://gitlab.tas.twn.network/twn/ptyktos/hashtrinity.gi
 tokio = { version = "1", features = ["rt-multi-thread", "macros"], optional = true }
 
 # feature `verdict` -- advisory voice-intent classifier over `modelfold::auto`.
-verdict = { path = "../verdict/verdict", optional = true }
+# Same DEP-1 repair as transcode: a path that leaves the repository is a one-machine build.
+# Pinned to webfold-ai/verdict at e37dee48 (the `verdict` crate is a subdirectory of that
+# workspace, which cargo reads as a package source without the siblings).
+verdict = { git = "https://github.com/webfold-ai/verdict", rev = "e37dee4843c4feebfbfb89712f6212b1b0bf5e5f", optional = true }
 
 # Live mic capture spawns a system recorder (pw-record/arecord/…) and reads PCM from
 # its stdout — no audio library is linked, so there are no extra build/system deps.
@@ -98,3 +103,5 @@ required-features = ["cloud"]
 name = "voice_intent_demo"
 path = "examples/voice_intent_demo.rs"
 required-features = ["verdict"]
+
+[workspace]
