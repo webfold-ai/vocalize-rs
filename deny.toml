@@ -1,0 +1,66 @@
+# cargo-deny configuration for vocalize-rs.
+#
+# Run with `cargo deny check advisories bans licenses sources` from the
+# workspace root. Wired into the rank-0 merge gate in `AGENTS.md`.
+
+[graph]
+all-features = false
+
+[advisories]
+version = 2
+yanked = "warn"
+ignore = [
+    # Added 2026-11-22: chrono is unmaintained (RUSTSEC-2026-0543, informational, no patched version); used directly.
+    # Removal: migrate to jiff or time. The other unmaintained and rsa advisories are tracked in .cargo/audit.toml.
+    "RUSTSEC-2026-0543",
+]
+
+[licenses]
+version = 2
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "CDLA-Permissive-2.0",
+]
+confidence-threshold = 0.8
+# No exceptions. (`indymilter`, GPL-3.0-or-later, used to come in through `sangsec`'s milter adapter,
+# which is now behind sangsec's optional `milter` feature that caretaker does not enable. If it
+# ever reappears in the graph, that is a licence problem to fix, not an exception to add.)
+exceptions = []
+
+[licenses.private]
+ignore = false
+registries = []
+
+[bans]
+multiple-versions = "warn"
+wildcards = "warn"
+highlight = "all"
+allow = []
+deny = []
+skip = []
+skip-tree = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# Exactly the git sources in Cargo.lock; `unknown-git = "deny"` refuses anything else.
+allow-git = [
+    "https://github.com/webfold-ai/talon",
+    "https://github.com/webfold-ai/telos",
+    "https://github.com/webfold-ai/apeiron",
+    "https://github.com/webfold-ai/wirefold",
+    "https://github.com/webfold-ai/transcode",
+    "https://github.com/Ptyktos/modelfold",
+    "https://github.com/Ptyktos/guardfold",
+    "https://github.com/Ptyktos/verdict",
+    "https://github.com/Ptyktos/transport",
+    "https://github.com/Ptyktos/relayfold",
+]
