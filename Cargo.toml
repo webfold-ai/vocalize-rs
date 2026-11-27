@@ -3,29 +3,73 @@ name = "vocalize"
 version = "0.1.0"
 edition = "2021"
 description = "Local, real-time, pure-Rust speech-to-text dictation (CPU)"
+default-run = "vocalize"
+
+[features]
+default = []
+# Build parakeet's GPU forward path (cudarc + nvrtc-compiled kernels). The
+# CPU path is unchanged; `gpu` adds the parakeet_gpu module + a runtime
+# device handle.  Requires CUDA driver libraries at runtime (libcuda.so.1
+# + libnvrtc.so) but not the toolkit/headers — kernels are pure C with
+# software f16 conversion, compiled via NVRTC at startup.
+gpu = ["cudarc", "half"]
+# The voicefold floor: fold's `bedrock` router/serve/sangdb + `hashtrinity`
+# SigV4/TLS/HTTP, surfaced as `vocalize::bedrock`, `vocalize::serve`,
+# `vocalize::memory`, `vocalize::mcp` plus the `vocalize-serve` and
+# `vocalize-mcp` bins. Off by default — the core STT build stays
+# dependency-light.
+cloud = ["dep:bedrock", "dep:hashtrinity", "dep:tokio"]
+# Advisory voice-command intent classifier (`verdict::voice_intent`) -- augments,
+# never replaces, `commands.rs`'s deterministic `parse_command`/`COMMAND_PHRASES`
+# grammar. Off by default, same discipline as `cloud`: the core STT build stays
+# dependency-light. See VERDICT-QUICKSTART.md in ../tim for the pattern this follows.
+verdict = ["dep:verdict"]
 
 [dependencies]
 realfft = "3"
 hound = "3.5"
 anyhow = "1"
+cudarc = { version = "0.13", default-features = false, features = ["cuda-12060", "driver", "nvrtc", "std", "f16"], optional = true }
+half = { version = "2", optional = true }
+# Sovereign sister-crate audio decode (FLAC/MP3/AAC), zero external deps, zero C.
+# WAV stays on hound. Replaces symphonia for the production STT data path: FLAC
+# (LibriSpeech), MP3 (CommonVoice), ADTS-AAC. transcode::flac is ~2.3× faster than
+# ffmpeg on the same hardware; OGG/m4a-AAC are not supported by transcode yet —
+# those formats are rare in STT corpora, so we drop them to kill the symphonia
+# dep entirely.
+# Pinned to webfold-ai/transcode at 5965f185: a git source, not the sibling checkout the
+# path pointed at (DEP-1: a path that leaves the repository builds only on one machine).
+transcode = { git = "https://github.com/webfold-ai/transcode", rev = "5965f185f679bff4299fc6de873332a45e5273a0" }
 
-# Real ASR inference, pure Rust (no Python/C++ kernels). CPU.
-candle-core = "0.10"
-candle-nn = "0.10"
-candle-transformers = "0.10"
-# decode-only; drop the reqwest/progressbar bloat but keep onig (the only native
-# regex backend in 0.21). onig is C, but used only for tokenizer encode — which we
-# never call — so the inference path stays pure Rust.
-tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
 serde_json = "1"
+# Read trained checkpoints at inference without pulling candle into the runtime path.
+safetensors = "0.4"
+# mmap large checkpoints (the 0.6b parakeet is 2.5 GB f32) so tensor bytes are a
+# coordinate GET into the file's page cache, not a heap copy — keeps load-time
+# RSS flat (~the INT8 model) instead of spiking +2.5 GB, which matters on phones.
+memmap2 = "0.9"
+# Data-parallel the per-clip CTC forward-backward across the minibatch (CTC is compute-
+# bound, so this scales — unlike the bandwidth-bound scan). Already in the tree via candle.
+rayon = "1"
+
+# ── voicefold floor (feature `cloud`) ────────────────────────────────────────────────
+# fold's HTTP/1.1 router + OpenAI-compatible serve + sangdb. `native` only — the
+# `daemon`/`bind-*`/meteroid surface stays out of this consumer.
+bedrock = { git = "https://github.com/Ptyktos/bedrock", optional = true, default-features = false, features = ["native"] }
+# fold's SigV4/TLS/HTTP client (the face S3's sync path uses) — signs and dials the
+# Bedrock Runtime endpoint. `syncfold` opens `hashtrinity::sync`.
+hashtrinity = { git = "https://gitlab.tas.twn.network/twn/ptyktos/hashtrinity.git", optional = true }
+# The `vocalize-serve` bin's runtime (`#[tokio::main]` + `bedrock::serve`).
+tokio = { version = "1", features = ["rt-multi-thread", "macros"], optional = true }
+
+# feature `verdict` -- advisory voice-intent classifier over `modelfold::auto`.
+# Same DEP-1 repair as transcode: a path that leaves the repository is a one-machine build.
+# Pinned to webfold-ai/verdict at e37dee48 (the `verdict` crate is a subdirectory of that
+# workspace, which cargo reads as a package source without the siblings).
+verdict = { git = "https://github.com/webfold-ai/verdict", rev = "e37dee4843c4feebfbfb89712f6212b1b0bf5e5f", optional = true }
 
 # Live mic capture spawns a system recorder (pw-record/arecord/…) and reads PCM from
 # its stdout — no audio library is linked, so there are no extra build/system deps.
-
-[features]
-# GPU training on the 3060: `cargo build --release --bin train --features cuda`
-# (needs the CUDA toolkit / nvcc on that box). CPU inference path is unaffected.
-cuda = ["candle-core/cuda", "candle-nn/cuda", "candle-transformers/cuda"]
 
 [profile.release]
 opt-level = 3
@@ -34,7 +78,30 @@ lto = "thin"
 [lib]
 name = "vocalize"
 path = "src/lib.rs"
+# `lib` (rlib) for the bins/tests; `cdylib` for the C-ABI shared library that the
+# Android keyboard's JNI layer loads (libvocalize.so). See src/ffi.rs.
+crate-type = ["lib", "cdylib"]
 
 [[bin]]
 name = "vocalize"
 path = "src/main.rs"
+
+# The floor server: `vocals serve` — Bedrock converse/transcribe/TTS over fold's
+# Router + sangdb-adjacent memory. Built only with `--features cloud`.
+[[bin]]
+name = "vocalize-serve"
+path = "src/bin/vocalize_serve.rs"
+required-features = ["cloud"]
+
+# MCP server over stdio (JSON-RPC 2.0) exposing the ASR + Bedrock + memory tools.
+[[bin]]
+name = "vocalize-mcp"
+path = "src/bin/vocalize_mcp.rs"
+required-features = ["cloud"]
+
+[[example]]
+name = "voice_intent_demo"
+path = "examples/voice_intent_demo.rs"
+required-features = ["verdict"]
+
+[workspace]

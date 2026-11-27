@@ -112,3 +112,54 @@ pub fn prompt(msg: &str) {
     print!("{msg}");
     let _ = std::io::stdout().flush();
 }
+
+/// **Live streaming capture**: spawn the recorder and deliver `chunk_samples`-sized
+/// 16 kHz mono f32 chunks via `on_chunk` *as they arrive* (i.e. every `chunk_ms` of
+/// wall time, give or take a syscall). Returns when the user presses Enter — what the
+/// caller then sees from the engine's accumulated state is the committed transcript.
+pub fn record_streaming<F: FnMut(&[f32])>(chunk_samples: usize, mut on_chunk: F) -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let backend = pick_backend()?;
+    let mut child = Command::new(backend.prog)
+        .args(backend.args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("spawn recorder `{}`", backend.prog))?;
+    let mut stdout = child.stdout.take().expect("child stdout was piped");
+
+    // Stdin watcher: parks on read_line, flips the stop flag when the user hits Enter.
+    // The thread exits naturally once the newline arrives, so the lock is released and
+    // the next call here gets a fresh stdin grab — no leak across loop iterations.
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_set = Arc::clone(&stop);
+    thread::spawn(move || {
+        let mut line = String::new();
+        let _ = std::io::stdin().lock().read_line(&mut line);
+        stop_set.store(true, Ordering::SeqCst);
+    });
+
+    let bytes_per_chunk = chunk_samples * 2; // S16LE
+    let mut buf = vec![0u8; bytes_per_chunk];
+    let mut pos = 0usize;
+    while !stop.load(Ordering::SeqCst) {
+        match stdout.read(&mut buf[pos..]) {
+            Ok(0) => break, // EOF
+            Ok(n) => {
+                pos += n;
+                if pos == bytes_per_chunk {
+                    let chunk: Vec<f32> = buf
+                        .chunks_exact(2)
+                        .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0)
+                        .collect();
+                    on_chunk(&chunk);
+                    pos = 0;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    Ok(())
+}

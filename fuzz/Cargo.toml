@@ -1,0 +1,24 @@
+[package]
+name = "vocalize-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "fuzz_import"
+path = "fuzz_targets/fuzz_import.rs"
+test = false
+doc = false
+bench = false
+
+# Keep cargo from walking up to a parent workspace.
+[workspace]
+
+# The decoders under test live in the pinned transcode crate, exactly as `src/audio.rs` uses them.
+transcode = { git = "https://github.com/webfold-ai/transcode", rev = "5965f185f679bff4299fc6de873332a45e5273a0" }

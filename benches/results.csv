@@ -1,0 +1,12 @@
+tool,wall_s,rtf,peak_rss_mb,cpu_pct,wer_pct,transcript
+vocalize-rs,0.59,0.054,246.6,692,0.00,""" And so my fellow Americans ask not what your country can do for you, ask what you can do for your country."""
+whisper.cpp,0.59,0.054,175.5,325,0.00,"And so my fellow Americans ask not what your country can do for you, ask what you can do for your country."
+candle,1.52,0.138,323.4,516,0.00,"and so my fellow Americans ask not what your country can do for you ask what you can do for your country"
+faster-whisper,2.83,0.257,768.2,241,0.00,"And so my fellow Americans ask not what your country can do for you ask what you can do for your country."
+whisperx,7.23,0.657,1245.8,192,0.00,"And so my fellow Americans ask not what your country can do for you, ask what you can do for your country."
+insanely-fast-whisper,6.85,0.623,1215.3,266,0.00,"And so my fellow Americans ask not what your country can do for you, ask what you can do for your country."
+parakeet,7.25,0.659,533.4,388,0.00,"And so my fellow Americans, ask not what your country can do for you. Ask what you can do for your country."
+vocalize-rs,1.4,0.127,246.6,746,0.00,""" And so my fellow Americans ask not what your country can do for you, ask what you can do for your country."""
+vocalize-rs-parakeet,2.82,0.256,572.4,448,0.00,"""And so my fellow Americans, ask not what your country can do for you. Ask what you can do for your country."""
+vocalize-rs-parakeet-ctc,2.7,0.245,572.2,437,4.55,"""And so, my fellow Americans, askk not what your country can do for you. Ask what you can do for your country."""
+vocalize-rs-parakeet-streaming,4.54,0.413,571.8,562,22.73,"""so my father . Ask not country can do for you. Ask what you can do for your country."""

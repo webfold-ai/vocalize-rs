@@ -1,0 +1,10 @@
+vocalize-rs
+Copyright 2026 TWN
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Third-party components keep their own terms; `cargo deny check licenses` is the
+gate, and `docs/MOBILE-BOUNDARY.md` records the one boundary that matters: the
+Android input-method fork of FUTO Keyboard is NOT part of this repository and is
+NOT Apache-2.0. It lives at twn/ai/vocalize-keyboard (private) under FUTO's own
+licence, and it consumes this crate only through the C ABI in `src/ffi.rs`.

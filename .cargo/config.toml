@@ -1,0 +1,12 @@
+# Android cdylib must carry a DT_SONAME so that consumers linking against it by
+# path (libjni_latinime.so in the vocalize-keyboard fork's CMake build) record
+# NEEDED=libvocalize.so rather than the absolute build-time path. Without this,
+# dlopen on-device fails: `library "/home/.../libvocalize.so" not found`.
+[target.aarch64-linux-android]
+rustflags = ["-C", "link-arg=-Wl,-soname,libvocalize.so"]
+
+[target.armv7-linux-androideabi]
+rustflags = ["-C", "link-arg=-Wl,-soname,libvocalize.so"]
+
+[target.x86_64-linux-android]
+rustflags = ["-C", "link-arg=-Wl,-soname,libvocalize.so"]
