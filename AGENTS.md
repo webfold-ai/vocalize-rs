@@ -31,7 +31,7 @@ that says nothing about the code. The gates above run on the build box, where th
 
 This repository is **Apache-2.0** (`LICENSE`, `NOTICE`). The Android input method is a **fork of
 FUTO Keyboard** with its own licence, and it lives in a **separate repository**,
-`twn/ai/vocalize-keyboard`. It consumes this crate only through the C ABI in `src/ffi.rs`.
+`webfold-ai/vocalize-keyboard`. It consumes this crate only through the C ABI in `src/ffi.rs`.
 
 **Never copy FUTO-licensed source into this repository**, and never add a dependency that drags a
 copyleft licence into the Apache tree: `cargo deny check licenses` fails the gate, and `deny.toml` is

@@ -8,7 +8,7 @@ every user of the Apache part, so they are separated:
 | | where it lives | licence | how it reaches the engine |
 |---|---|---|---|
 | engine (this repo) | `webfold-ai/vocalize-rs` | Apache-2.0 | — |
-| Android IME | `twn/ai/vocalize-keyboard` (private) | FUTO Keyboard's own | **C ABI only**: `src/ffi.rs` → `cdylib` → JNI |
+| Android IME | `webfold-ai/vocalize-keyboard` (private) | **FUTO Source First License 1.1-kb** | **C ABI only**: `src/ffi.rs` → `cdylib` → JNI |
 
 ## The one seam
 
@@ -28,6 +28,14 @@ system, no shared source tree, and no path dependency in either direction.
    artefact. The fork does not build this crate from a checkout.
 4. **A licence header travels with a copied file.** There are no copied files; if one appears, this
    rule is the one that was broken.
+
+## The licence consequence, stated once
+
+FUTO's licence allows use for any purpose but **modification and distribution only non-commercially**
+and free of charge. So: internal use and personal builds are fine; **an IME built on that fork cannot
+be shipped as a commercial product without FUTO's permission**. The Apache-2.0 engine has no such
+restriction — the constraint attaches to the fork, not to `src/ffi.rs`, and that is precisely why the
+two live in different repositories.
 
 ## Why a fork at all
 
