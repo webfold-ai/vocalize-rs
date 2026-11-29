@@ -1,100 +1,54 @@
 # vocalize
 
-Local, real-time, **pure-Rust** speech-to-text dictation for Linux. CPU-only, no cloud
-dependencies. Alternative to Wispr Flow / OpenWhispr, aimed at small + fast + private.
+Vocalize is a Rust program that turns speech into text on your own computer, using only the CPU.
 
-## Status — production STT, on-device
+## Status
 
-The whole inference stack is **pure Rust** — no Python, no PyTorch/ONNX, no candle, no GPU, **no
-linked audio library**. The default engine is **parakeet** (NVIDIA Parakeet TDT-CTC-110m on an
-INT8+AVX2 backbone): *non-autoregressive* — the audio collapses to tokens in one parallel pass, no
-decoder loop, no 30-second window. The same Rust core ships on **mobile** (`../vocalize-keyboard`, a
-FUTO-keyboard fork — long-form structured notes + diarization, offline). whisper-tiny.en is an opt-in
-fallback (`--whisper-rotor`).
+Preview. It is not published on crates.io. It runs a Parakeet speech model on Linux. The command-line tool, a small HTTP server (`vocalize-serve`) and an MCP server (`vocalize-mcp`) are in this repository. Model weights are not in the repository; you download them yourself. The commands below were not run when this README was written (not verified).
 
-```
-$ cargo run --release -- samples/jfk.wav
-Model:  parakeet-tdt-ctc-110m (TDT path)
-Transcribed 11.00s of audio in 506 ms  →  21.8x realtime (RTF 0.046).
-Transcript:
-  "And so my fellow Americans, ask not what your country can do for you. Ask what you can do for your country."
-```
+## What it does
 
-> **Architecture & design:** [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — what it is and how it
-> works, with system diagrams · [docs/DESIGN-VS-LEGACY.md](docs/DESIGN-VS-LEGACY.md) — the choices vs
-> legacy ASR/ML, point by point.
+Vocalize reads an audio file or a live microphone and prints a transcript. It runs the whole model in Rust. It needs no Python, no ONNX runtime and no GPU, and it links no audio library. For the microphone it starts a recorder that is already installed (`pw-record`, `arecord`, `parecord` or `sox`) and reads the audio from it.
 
-| Engine | Model | Decode | State |
-|---|---|---|---|
-| `parakeet` (default) | NVIDIA Parakeet TDT-CTC 110m / 0.6b | **non-autoregressive** (TDT / CTC) | ✅ production (desktop + mobile) |
-| `--whisper-rotor` | whisper-tiny.en (OpenAI weights) | autoregressive | ✅ fallback |
-| `--ssm` / `--model` | custom diagonal-SSM + CTC, O(1)/step | frame-incremental streaming | ⚙️ research (trainable, our own arch) |
+The default engine is NVIDIA Parakeet TDT-CTC 110m. It turns the whole audio into tokens in one parallel pass. Other Parakeet sizes are chosen with `--parakeet-variant`. Whisper tiny.en (`--whisper-rotor`) is an optional fallback. A small custom model (`--ssm`) is research code with untrained weights.
 
-| Module | What it does | State |
-|---|---|---|
-| `parakeet` | FastConformer encoder + TDT/CTC heads (the default engine) | ✅ |
-| `commands` | the **collapse refiner** — voice commands + spoken corrections, ~2 µs, no LLM | ✅ tested |
-| `dsp` / `audio` | log-mel frontend (real FFT, no matmul) · decode any audio → 16 kHz mono | ✅ |
-| `mic` | live capture by spawning a system recorder (pw-record/arecord/…) — **no audio lib linked** | ✅ |
-| `engine` | `SttEngine` trait + all engines, selected via a HashMap dispatch | ✅ |
+A command layer applies spoken edits such as "scratch that" to the running text. It does not call a language model.
 
-## Get the model (one-time, ~154 MB, not committed)
+The `ffi` module exposes the engine through a C interface. An Android keyboard app uses it. That app is a separate project with a different licence and is not part of this repository.
 
-Weights live in `models/whisper-tiny.en/` and are git-ignored. Fetch them:
+## Quick start
+
+You need a Rust toolchain. Put the Parakeet 110m files in `models/parakeet-tdt-ctc-110m/`. The loader reads `model.safetensors` and `vocab.txt` there. Use `--parakeet-dir` to point somewhere else.
 
 ```sh
-D=models/whisper-tiny.en; mkdir -p "$D"
-base=https://huggingface.co/openai/whisper-tiny.en/resolve/main
-curl -L -o "$D/config.json"       "$base/config.json"
-curl -L -o "$D/tokenizer.json"    "$base/tokenizer.json"
-curl -L -o "$D/model.safetensors" "$base/model.safetensors"
-curl -L -o "$D/melfilters.bytes"  https://raw.githubusercontent.com/huggingface/candle/main/candle-examples/examples/whisper/melfilters.bytes
+cargo run --release -- speech.wav     # transcribe a file
+cargo run --release -- --mic          # live dictation, one utterance per Enter
+cargo test --release                  # unit tests
 ```
 
-Override the location with `$VOCALIZE_MODEL`.
+`--whisper-rotor` needs the files from `openai/whisper-tiny.en` in `models/whisper-tiny.en/` (`model.safetensors`, `tokenizer.json`, `config.json`, `melfilters.bytes`).
 
-## Run
+Set `VOCALIZE_RECORDER` to force one microphone backend.
 
-```sh
-cargo run --release                 # transcribes samples/jfk.wav
-cargo run --release -- speech.wav    # any WAV (any rate/channels → 16 kHz mono)
-cargo test --release                 # command-grammar + streaming unit tests
-```
+This README gives no speed numbers. [docs/parakeet-gpu-bench.md](docs/parakeet-gpu-bench.md) and [docs/parakeet-0.6b-verify.md](docs/parakeet-0.6b-verify.md) hold the measurements that exist.
 
-### Live microphone
+## Scope and non-goals
 
-```sh
-cargo run --release -- --mic
-```
+- In scope: offline, on-device transcription and dictation on the CPU.
+- Not in scope: cloud transcription, a graphical app, Windows or macOS support.
+- The GPU path (`--features gpu`) is experimental.
+- The training code and the custom model are research and not ready for use.
 
-Records each utterance until you press Enter, transcribes it, and applies voice
-commands ("scratch that", "cap that", …) to a running document.
+More detail: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/DESIGN-VS-LEGACY.md](docs/DESIGN-VS-LEGACY.md), [docs/MOBILE-BOUNDARY.md](docs/MOBILE-BOUNDARY.md).
 
-**No audio library is linked.** Instead of binding ALSA/PulseAudio (which would chain
-the build to `libasound2-dev` and the system's audio packaging), capture spawns a
-recorder that's already present and reads raw 16 kHz mono PCM from its stdout. The
-backend is auto-detected in this order — **pw-record → arecord → parecord → sox** —
-and can be forced with `$VOCALIZE_RECORDER`. So the whole project builds with zero
-system dependencies, and live mic works on any of ALSA/PipeWire/PulseAudio without a
-single C library on the link line.
+## Licence
 
-## Two model paths
+Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE). Model weights keep their own licences.
 
-- **`whisper` (now):** a proven, already-trained model run in pure Rust. This is what
-  makes it usable today.
-- **`model` (our own, future):** a custom causal diagonal-SSM + CTC architecture sized
-  for streaming dictation — frame-synchronous, O(1) state/step, ~50 ms emission latency
-  on CPU (no Whisper-style per-inference floor). The shapes and decode path are real but
-  the weights are random; it needs *training* (no pretrained model has this shape to
-  convert from). Full design & training plan: **[docs/streaming-ssm-spec.md](docs/streaming-ssm-spec.md)**.
+## Attribution
 
-## Next
+The Parakeet models are from NVIDIA. The Whisper weights are from OpenAI. There is no ATTRIBUTION.md in this repository. [NOTICE](NOTICE) records third-party terms.
 
-- Streaming partials for Whisper (sliding-window re-decode + LocalAgreement).
-- Pin/select a specific input device (currently uses the system default).
-- Wider command grammar + punctuation polish.
-- Train the custom SSM model so the whole stack — including the model — is ours.
+## Security contact
 
-## License
-
-MIT
+Report vulnerabilities privately with GitHub private vulnerability reporting (the Security tab of this repository). Do not open a public issue.
