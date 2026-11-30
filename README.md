@@ -1,5 +1,7 @@
 # vocalize
 
+![vocalize-rs](assets/social-card.png)
+
 Vocalize is a Rust program that turns speech into text on your own computer, using only the CPU.
 
 ## Status
