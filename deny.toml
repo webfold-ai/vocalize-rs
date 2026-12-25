@@ -29,8 +29,8 @@ allow = [
     "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.8
-# No exceptions. (`indymilter`, GPL-3.0-or-later, used to come in through `sangsec`'s milter adapter,
-# which is now behind sangsec's optional `milter` feature that caretaker does not enable. If it
+# No exceptions. (`indymilter`, GPL-3.0-or-later, used to come in through `talon`'s milter adapter,
+# which is now behind talon's optional `milter` feature that caretaker does not enable. If it
 # ever reappears in the graph, that is a licence problem to fix, not an exception to add.)
 exceptions = []
 
